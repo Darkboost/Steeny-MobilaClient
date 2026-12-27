@@ -12,6 +12,7 @@ interface ShellState {
   setTab: (tab: TabName) => void;
   setConnectOpen: (open: boolean) => void;
   setUnread: (unread: number) => void;
+  setBadges: (unread: number, supportUnread: number) => void;
   loadBadges: () => Promise<void>;
   clearBadges: () => void;
 }
@@ -25,6 +26,7 @@ export const useShellStore = create<ShellState>((set) => ({
   setTab: (tab) => set({ tab }),
   setConnectOpen: (connectOpen) => set({ connectOpen }),
   setUnread: (unread) => set({ unread }),
+  setBadges: (unread, supportUnread) => set({ unread, supportUnread }),
   loadBadges: async () => {
     const [notifications, support] = await Promise.allSettled([
       apiService.notifications(1),

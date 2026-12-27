@@ -52,6 +52,14 @@ export function formatRelative(value?: string | null): string {
   return formatDate(value);
 }
 
+/** File size in the wording the support backend uses (`support_files.human_size`). */
+export function formatFileSize(size?: number | null): string {
+  const bytes = Math.max(0, Math.round(size ?? 0));
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1048576) return `${Math.round(bytes / 1024)} КБ`;
+  return `${(bytes / 1048576).toFixed(1).replace('.', ',')} МБ`;
+}
+
 export function pluralize(count: number, one: string, few: string, many: string): string {
   const mod100 = count % 100;
   const mod10 = count % 10;

@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Image,
+  Linking,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 import * as Crypto from 'expo-crypto';
+import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
+import { useLocalSearchParams } from 'expo-router';
+import BottomSheet, { useSheetStyles } from '@/components/BottomSheet';
 import ScreenState from '@/components/ScreenState';
+import SupportMessageFiles from '@/components/support/SupportMessageFiles';
 import Badge from '@/components/ui/Badge';
 import Button from '@/components/ui/Button';
 import Icon from '@/components/ui/Icon';
@@ -14,7 +28,19 @@ import { useTheme, useThemedStyles, withAlpha, type Theme } from '@/theme';
 import type { SupportMessage, SupportTicket } from '@/types';
 import { showAlert } from '@/utils/dialog';
 import { errorText } from '@/utils/errors';
-import { formatDate, formatRelative, pluralize } from '@/utils/format';
+import { formatDate, formatFileSize, formatRelative } from '@/utils/format';
+import {
+  SUPPORT_MAX_FILES,
+  SUPPORT_PICKER_ACCEPT,
+  SUPPORT_PICKER_TYPES,
+  isImageMime,
+  pickedFromDocument,
+  pickedFromImage,
+  toUploadFiles,
+  validatePickedFiles,
+  withResolvedSize,
+  type SupportPickedFile,
+} from '@/utils/supportFiles';
 
 const SUPPORT_EMAIL = 'support@steeny.xyz';
 
@@ -37,6 +63,7 @@ const timeOf = (value?: string | null) =>
 export default function SupportScreen() {
   const theme = useTheme();
   const styles = useThemedStyles(createStyles);
+  const sheetStyles = useSheetStyles();
   const refreshBadges = useShellStore((s) => s.loadBadges);
 
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
@@ -49,16 +76,30 @@ export default function SupportScreen() {
   const [threadLoading, setThreadLoading] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<SupportPickedFile[]>([]);
+  const [uploads, setUploads] = useState(true);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [closing, setClosing] = useState(false);
   const scrollRef = useRef<ScrollView | null>(null);
   const threadIdRef = useRef<number | null>(null);
+  const params = useLocalSearchParams<{ ticket?: string }>();
+  const handledTicketRef = useRef<string | null>(null);
+  // Reuse the idempotency key while retrying the same failed message.
+  const pendingSendRef = useRef<{ clientId: string; signature: string } | null>(null);
+
+  const resetDraft = useCallback(() => {
+    pendingSendRef.current = null;
+    setDraft('');
+    setAttachments([]);
+  }, []);
 
   const loadTickets = useCallback(async () => {
     setError(null);
     try {
       const res = await apiService.supportChats();
       setTickets(res.data.tickets);
+      if (res.data.uploads !== undefined) setUploads(res.data.uploads);
     } catch (e) {
       setError(errorText(e, 'Не удалось загрузить обращения'));
     } finally {
@@ -79,11 +120,13 @@ export default function SupportScreen() {
     setMessages([]);
     setThreadError(null);
     setThreadLoading(true);
+    resetDraft();
     try {
       const res = await apiService.supportThread(ticket.id, true);
       if (threadIdRef.current !== ticket.id) return;
       setThread(res.data.ticket);
       setMessages(res.data.messages);
+      if (res.data.uploads !== undefined) setUploads(res.data.uploads);
       loadTickets();
     } catch (e) {
       if (threadIdRef.current === ticket.id) {
@@ -92,7 +135,19 @@ export default function SupportScreen() {
     } finally {
       if (threadIdRef.current === ticket.id) setThreadLoading(false);
     }
-  }, [loadTickets]);
+  }, [loadTickets, resetDraft]);
+
+  // A push tap can open a specific ticket via `/support?ticket=<id>`.
+  useEffect(() => {
+    const raw = params.ticket;
+    if (!raw || loading || handledTicketRef.current === raw) return;
+    const wanted = Number(raw);
+    const ticket = tickets.find((item) => item.id === wanted);
+    if (!ticket) return;
+    handledTicketRef.current = raw;
+    const timer = setTimeout(() => void openThread(ticket), 0);
+    return () => clearTimeout(timer);
+  }, [params.ticket, loading, tickets, openThread]);
 
   useEffect(() => {
     if (!thread || thread.status !== 'open') return;
@@ -104,6 +159,7 @@ export default function SupportScreen() {
         if (threadIdRef.current !== id) return;
         setThread(res.data.ticket);
         setMessages(res.data.messages);
+        if (res.data.uploads !== undefined) setUploads(res.data.uploads);
       } catch {
         /* a failed poll must not close the chat */
       }
@@ -132,18 +188,118 @@ export default function SupportScreen() {
     }
   };
 
+  const addPicked = useCallback(
+    (picked: SupportPickedFile[]) => {
+      const { accepted, error } = validatePickedFiles(attachments, picked);
+      if (error) showAlert('Не удалось добавить файл', error);
+      if (accepted.length > 0) setAttachments([...attachments, ...accepted]);
+    },
+    [attachments],
+  );
+
+  const openPicker = () => {
+    if (sending) return;
+    if (attachments.length >= SUPPORT_MAX_FILES) {
+      showAlert(
+        'Вложение не добавлено',
+        `В сообщение можно добавить до ${SUPPORT_MAX_FILES} файлов`,
+      );
+      return;
+    }
+    setPickerOpen(true);
+  };
+
+  const removeAttachment = (key: string) => {
+    if (sending) return;
+    setAttachments((current) => current.filter((item) => item.key !== key));
+  };
+
+  // Wait out the sheet's fade before presenting a picker on iOS: UIKit refuses
+  // a second presentation while the modal is still dismissing.
+  const fromSheet = (start: () => Promise<void>) => {
+    setPickerOpen(false);
+    if (Platform.OS === 'ios') {
+      setTimeout(() => void start(), 320);
+    } else {
+      void start();
+    }
+  };
+
+  const pickPhotos = async () => {
+    const remaining = SUPPORT_MAX_FILES - attachments.length;
+    if (remaining <= 0) return;
+    try {
+      if (Platform.OS !== 'web') {
+        const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!permission.granted) {
+          showAlert('Нет доступа к галерее', 'Разрешите доступ к фото в настройках устройства.');
+          return;
+        }
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: remaining,
+        quality: 0.9,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const picked = await Promise.all(
+        result.assets.map(async (asset, index) => withResolvedSize(pickedFromImage(asset, index))),
+      );
+      addPicked(picked);
+    } catch (e) {
+      showAlert('Не удалось выбрать фото', errorText(e, 'Попробуйте ещё раз.'));
+    }
+  };
+
+  const pickFiles = async () => {
+    const remaining = SUPPORT_MAX_FILES - attachments.length;
+    if (remaining <= 0) return;
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: Platform.OS === 'web' ? SUPPORT_PICKER_ACCEPT : SUPPORT_PICKER_TYPES,
+        multiple: true,
+        copyToCacheDirectory: true,
+        base64: false,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const picked = await Promise.all(
+        result.assets.map((asset) => withResolvedSize(pickedFromDocument(asset))),
+      );
+      addPicked(picked);
+    } catch (e) {
+      showAlert('Не удалось выбрать файл', errorText(e, 'Попробуйте ещё раз.'));
+    }
+  };
+
   const send = async () => {
     const text = draft.trim();
-    if (!text || !thread || sending || thread.status !== 'open') return;
+    if ((!text && attachments.length === 0) || !thread || sending || thread.status !== 'open') return;
+    if (attachments.length > 0 && !uploads) {
+      setThreadError('Загрузка файлов сейчас недоступна');
+      return;
+    }
     setSending(true);
     setThreadError(null);
+    const signature = `${text}\u0000${attachments.map((f) => `${f.name}:${f.size ?? ''}`).join('|')}`;
+    const clientId =
+      pendingSendRef.current?.signature === signature
+        ? pendingSendRef.current.clientId
+        : newClientId();
+    pendingSendRef.current = { clientId, signature };
     try {
-      const res = await apiService.postSupportMessage(thread.id, text, newClientId());
+      const uploadFiles = await toUploadFiles(attachments);
+      const res = await apiService.postSupportMessage(thread.id, text, clientId, uploadFiles);
+      if (threadIdRef.current !== thread.id) return;
       setMessages((prev) => [...prev, res.data.message]);
+      pendingSendRef.current = null;
       setDraft('');
+      setAttachments([]);
       loadTickets();
     } catch (e) {
-      setThreadError(errorText(e, 'Не удалось отправить сообщение'));
+      if (threadIdRef.current === thread.id) {
+        setThreadError(errorText(e, 'Не удалось отправить сообщение'));
+      }
     } finally {
       setSending(false);
     }
@@ -153,9 +309,10 @@ export default function SupportScreen() {
     threadIdRef.current = null;
     setThread(null);
     setMessages([]);
-    setDraft('');
+    setPickerOpen(false);
+    resetDraft();
     refreshBadges().catch(() => {});
-  }, [refreshBadges]);
+  }, [refreshBadges, resetDraft]);
 
   const closeTicket = () => {
     if (!thread || closing || thread.status !== 'open' || !thread.can_close) return;
@@ -192,67 +349,153 @@ export default function SupportScreen() {
 
   if (thread) {
     const open = thread.status === 'open';
+    const canSend = Boolean(draft.trim() || attachments.length > 0) && !sending;
     const composer = open ? (
-      <>
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          style={styles.input}
-          placeholder="Сообщение"
-          placeholderTextColor={theme.muted}
-          accessibilityLabel="Сообщение"
-          multiline
-          maxLength={4000}
-        />
-        <Press
-          accessibilityLabel="Отправить"
-          disabled={!draft.trim() || sending}
-          style={styles.send}
-          onPress={send}
-        >
-          {sending ? (
-            <ActivityIndicator size="small" color={theme.onAccent} />
-          ) : (
-            <Icon name="send" size={18} color={theme.onAccent} />
-          )}
-        </Press>
-      </>
+      <View style={styles.composer}>
+        {attachments.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.attachments}
+          >
+            {attachments.map((file) => (
+              <View key={file.key} style={styles.attachment}>
+                {isImageMime(file.type) ? (
+                  <Image source={{ uri: file.uri }} style={styles.attachmentThumb} />
+                ) : (
+                  <View style={styles.attachmentIcon}>
+                    <Icon name="file" size={16} color={theme.accent} />
+                  </View>
+                )}
+                <View style={styles.attachmentText}>
+                  <Text style={styles.attachmentName} numberOfLines={1}>
+                    {file.name}
+                  </Text>
+                  <Text style={styles.attachmentMeta} numberOfLines={1}>
+                    {formatFileSize(file.size ?? 0)}
+                  </Text>
+                </View>
+                <Press
+                  accessibilityLabel={`Убрать ${file.name}`}
+                  hitSlop={8}
+                  disabled={sending}
+                  style={styles.attachmentRemove}
+                  onPress={() => removeAttachment(file.key)}
+                >
+                  <Icon name="close" size={12} color={theme.muted} />
+                </Press>
+              </View>
+            ))}
+          </ScrollView>
+        ) : null}
+        <View style={styles.composerRow}>
+          {uploads ? (
+            <Press
+              accessibilityLabel="Прикрепить файл"
+              disabled={sending}
+              style={[styles.attach, sending && styles.dimmed]}
+              onPress={openPicker}
+            >
+              <Icon name="paperclip" size={19} color={theme.muted} />
+            </Press>
+          ) : null}
+          <TextInput
+            value={draft}
+            onChangeText={setDraft}
+            style={styles.input}
+            placeholder="Сообщение"
+            placeholderTextColor={theme.muted}
+            accessibilityLabel="Сообщение"
+            multiline
+            maxLength={4000}
+          />
+          <Press
+            accessibilityLabel="Отправить"
+            disabled={!canSend}
+            style={[styles.send, !canSend && styles.dimmed]}
+            onPress={send}
+          >
+            {sending ? (
+              <ActivityIndicator size="small" color={theme.onAccent} />
+            ) : (
+              <Icon name="send" size={18} color={theme.onAccent} />
+            )}
+          </Press>
+        </View>
+        {attachments.length === 0 ? (
+          <Text style={styles.attachHint}>
+            {uploads
+              ? `До ${SUPPORT_MAX_FILES} файлов · 8 МБ каждый · вместе до 10 МБ`
+              : 'Загрузка вложений сейчас недоступна'}
+          </Text>
+        ) : null}
+      </View>
     ) : (
       <Text style={styles.closed}>Обращение закрыто. Создайте новое, если вопрос остался.</Text>
     );
 
     return (
-      <Pane
-        title={`Обращение #${thread.id}`}
-        subtitle={[open ? 'Открыто' : 'Закрыто', thread.created_at && `создано ${formatRelative(thread.created_at)}`]
-          .filter(Boolean)
-          .join(' · ')}
-        scroll={false}
-        onBack={closeThread}
-        action={
-          open && thread.can_close ? (
-            <Button label="Закрыть" kind="soft" size="small" busy={closing} onPress={closeTicket} />
-          ) : null
-        }
-        footer={composer}
-      >
-        {threadLoading && messages.length === 0 ? (
-          <ActivityIndicator color={theme.accent} style={styles.spinner} />
-        ) : (
-          <ScrollView
-            ref={scrollRef}
-            contentContainerStyle={styles.messages}
-            keyboardShouldPersistTaps="handled"
-            onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
-          >
-            <Text style={styles.polite}>Общайтесь вежливо, иначе администратор закроет обращение.</Text>
-            {messages.map((message, index) => (
-              <Message key={message.id} message={message} previous={messages[index - 1]} />
-            ))}
-            {threadError ? <Text style={styles.error}>{threadError}</Text> : null}
-          </ScrollView>
-        )}
-      </Pane>
+      <>
+        <Pane
+          title={`Обращение #${thread.id}`}
+          subtitle={[open ? 'Открыто' : 'Закрыто', thread.created_at && `создано ${formatRelative(thread.created_at)}`]
+            .filter(Boolean)
+            .join(' · ')}
+          scroll={false}
+          onBack={closeThread}
+          action={
+            open && thread.can_close ? (
+              <Button label="Закрыть" kind="soft" size="small" busy={closing} onPress={closeTicket} />
+            ) : null
+          }
+          footer={composer}
+        >
+          {threadLoading && messages.length === 0 ? (
+            <ActivityIndicator color={theme.accent} style={styles.spinner} />
+          ) : (
+            <ScrollView
+              ref={scrollRef}
+              contentContainerStyle={styles.messages}
+              keyboardShouldPersistTaps="handled"
+              onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
+            >
+              <Text style={styles.polite}>Общайтесь вежливо, иначе администратор закроет обращение.</Text>
+              {messages.map((message, index) => (
+                <Message
+                  key={message.id}
+                  ticketId={thread.id}
+                  message={message}
+                  previous={messages[index - 1]}
+                />
+              ))}
+              {threadError ? <Text style={styles.error}>{threadError}</Text> : null}
+            </ScrollView>
+          )}
+        </Pane>
+        <BottomSheet
+          visible={pickerOpen}
+          title="Прикрепить"
+          subtitle="Фото из галереи или файл с устройства"
+          scroll={false}
+          onClose={() => setPickerOpen(false)}
+        >
+          <Press style={sheetStyles.row} onPress={() => fromSheet(pickPhotos)}>
+            <Icon name="image" size={20} color={theme.accent} />
+            <Text style={sheetStyles.rowLabel}>Фото</Text>
+            <Icon name="chevron-right" size={15} color={theme.muted} />
+          </Press>
+          <Press style={sheetStyles.row} onPress={() => fromSheet(pickFiles)}>
+            <Icon name="file" size={20} color={theme.accent} />
+            <Text style={sheetStyles.rowLabel}>Файл</Text>
+            <Icon name="chevron-right" size={15} color={theme.muted} />
+          </Press>
+          <Text style={sheetStyles.hint}>
+            PNG, JPG, GIF, WEBP, PDF, ZIP, TXT или LOG. До {SUPPORT_MAX_FILES} файлов, 8 МБ каждый,
+            вместе до 10 МБ.
+          </Text>
+        </BottomSheet>
+      </>
     );
   }
 
@@ -305,11 +548,19 @@ export default function SupportScreen() {
   );
 }
 
-function Message({ message, previous }: { message: SupportMessage; previous?: SupportMessage }) {
+function Message({
+  ticketId,
+  message,
+  previous,
+}: {
+  ticketId: number;
+  message: SupportMessage;
+  previous?: SupportMessage;
+}) {
   const styles = useThemedStyles(createStyles);
   const mine = message.author === 'user';
   const newDay = Boolean(message.created_at) && dayOf(message.created_at) !== dayOf(previous?.created_at);
-  const files = message.files?.length ?? 0;
+  const files = message.files ?? [];
   return (
     <>
       {newDay ? <Text style={styles.day}>{dayLabel(message.created_at ?? '')}</Text> : null}
@@ -322,10 +573,8 @@ function Message({ message, previous }: { message: SupportMessage; previous?: Su
             {message.body}
           </Text>
         ) : null}
-        {files > 0 ? (
-          <Text style={[styles.body, mine && styles.mineText]}>
-            {files} {pluralize(files, 'вложение', 'вложения', 'вложений')} — смотрите на сайте
-          </Text>
+        {files.length > 0 ? (
+          <SupportMessageFiles ticketId={ticketId} files={files} mine={mine} />
         ) : null}
         <Text style={[styles.sent, mine && styles.mineSent]}>
           {timeOf(message.created_at)}
@@ -382,6 +631,52 @@ const createStyles = (t: Theme) =>
     },
     mineSent: { color: withAlpha(t.onAccent, 0.75) },
     error: { color: t.danger, fontSize: 13, textAlign: 'center', marginTop: 8 },
+    composer: { flex: 1, gap: 8 },
+    composerRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 8 },
+    attach: {
+      width: 44,
+      height: 44,
+      borderRadius: 22,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.hover,
+    },
+    dimmed: { opacity: 0.5 },
+    attachHint: { color: t.muted, fontSize: 10.5, lineHeight: 14, paddingHorizontal: 4 },
+    attachments: { gap: 8, paddingVertical: 2 },
+    attachment: {
+      maxWidth: 210,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingLeft: 6,
+      paddingRight: 5,
+      paddingVertical: 5,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: t.border,
+      backgroundColor: withAlpha(t.card, 0.85),
+    },
+    attachmentThumb: { width: 32, height: 32, borderRadius: 8, backgroundColor: t.hover },
+    attachmentIcon: {
+      width: 32,
+      height: 32,
+      borderRadius: 8,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.hover,
+    },
+    attachmentText: { flexShrink: 1, minWidth: 0 },
+    attachmentName: { color: t.text, fontSize: 12, lineHeight: 16, fontWeight: '800' },
+    attachmentMeta: { color: t.muted, fontSize: 10.5, lineHeight: 14, fontWeight: '700' },
+    attachmentRemove: {
+      width: 24,
+      height: 24,
+      borderRadius: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: t.hover,
+    },
     input: {
       flex: 1,
       minHeight: 44,

@@ -1,4 +1,6 @@
+import { Platform } from 'react-native';
 import { api } from './api';
+
 import type {
   InitResponse,
   PlaylistCard,
@@ -35,6 +37,7 @@ import type {
   LyricsSource,
   YtSearchTrack,
   LyricaSyncResponse,
+  SubscriptionStatus,
   PlaylistMember,
   PlaylistPrivacy,
   ProfileCard,
@@ -68,6 +71,15 @@ import type {
   ExternalPlaylistImportResponse,
   ExternalPlaylistSyncResponse,
 } from '@/types';
+
+/** One attachment queued for `POST /api/support/chats/<id>/messages`. */
+export interface SupportUploadFile {
+  uri: string;
+  name: string;
+  type: string;
+  /** Web pickers return the real File; native sends `{ uri, name, type }`. */
+  file?: unknown;
+}
 
 interface TrackQuery {
   title: string;
@@ -309,11 +321,36 @@ export const apiService = {
     api.get<import('@/types').SupportThreadResponse>(
       `/api/support/chats/${id}${markRead ? '?read=1' : ''}`,
     ),
-  postSupportMessage: (id: number, text: string, clientId: string) =>
-    api.post<{ message: import('@/types').SupportMessage }>(
-      `/api/support/chats/${id}/messages`,
-      { text, client_id: clientId },
-    ),
+  postSupportMessage: (
+    id: number,
+    text: string,
+    clientId: string,
+    files: SupportUploadFile[] = [],
+  ) => {
+    const url = `/api/support/chats/${id}/messages`;
+    if (files.length === 0) {
+      return api.post<{ message: import('@/types').SupportMessage }>(url, {
+        text,
+        client_id: clientId,
+      });
+    }
+    // Multipart: the backend reads `text`, `client_id` and repeated `files`
+    // post fields; JSON requests cannot carry attachments.
+    const form = new FormData() as FormData & { append(name: string, value: unknown): void };
+    form.append('text', text);
+    form.append('client_id', clientId);
+    for (const file of files) {
+      // On web the picker exposes a real File; the {uri, name, type} shape is
+      // React Native-only (same rule as src/utils/upload.ts).
+      form.append(
+        'files',
+        Platform.OS === 'web' && file.file
+          ? file.file
+          : { uri: file.uri, name: file.name, type: file.type },
+      );
+    }
+    return api.post<{ message: import('@/types').SupportMessage }>(url, form);
+  },
   closeSupportChat: (id: number) =>
     api.post<{ ticket: import('@/types').SupportTicket }>(
       `/api/support/chats/${id}/close`,
@@ -470,6 +507,10 @@ export const apiService = {
   /** Poll an in-flight Lyrica job (GET keeps it alive). */
   lyricaStatus: (params: LyricsQuery) =>
     api.get<LyricaSyncResponse>('/api/lyrics/lyrica', { params }),
+
+  /* ---------- Steeny Plus ---------- */
+  subscriptionStatus: () => api.get<SubscriptionStatus>('/api/subscription'),
+  subscriptionTrial: () => api.post<SubscriptionStatus>('/api/subscription/trial'),
 };
 
 export type ApiService = typeof apiService;

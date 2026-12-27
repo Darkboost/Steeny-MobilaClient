@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiService } from '@/services/endpoints';
+import { useAuthStore } from '@/store/authStore';
 import { usePlayerStore } from '@/store/playerStore';
-import type { LyricaSyncResponse, LyricsResponse, LyricsSource, PlayableTrack } from '@/types';
+import type {
+  LyricaSyncResponse, LyricsResponse, LyricsSource, Nullable, PlayableTrack, SingerDocument,
+} from '@/types';
 import { errorText } from '@/utils/errors';
 import { AUTO_ID, hasText, lyricsQuery, mergeTexts, type SyncedLine } from '@/utils/lyrics';
+import { normalizeSinger } from '@/utils/singer';
 
 const POLL_MS = 4000;
 
@@ -13,6 +17,9 @@ interface Sync {
   error?: string;
   /** `false` once the server says its synchronizer is off. */
   available: boolean;
+  singer?: Nullable<SingerDocument>;
+  singerAvailable?: boolean;
+  singerLocked?: boolean;
 }
 
 interface Found {
@@ -22,6 +29,19 @@ interface Found {
   items: LyricsSource[];
 }
 
+interface Timed {
+  id: LyricsSource['id'];
+  lines: SyncedLine[];
+  name: string;
+  singer?: Nullable<SingerDocument>;
+}
+
+const singerFlags = (data: LyricaSyncResponse): Pick<Sync, 'singer' | 'singerAvailable' | 'singerLocked'> => ({
+  singer: data.singer,
+  singerAvailable: data.singer_available,
+  singerLocked: data.singer_locked,
+});
+
 /**
  * Every text of one track: the server's best match, the other services, what
  * listeners chose and what was found by hand. Lives as long as the track does,
@@ -29,6 +49,8 @@ interface Found {
  */
 export function useLyrics(track: PlayableTrack, active: boolean) {
   const requested = useRef(false);
+  const requestedPlus = useRef(false);
+  const isPlus = useAuthStore((s) => Boolean(s.user?.is_plus));
   const [primary, setPrimary] = useState<LyricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [sources, setSources] = useState<LyricsSource[]>([]);
@@ -37,8 +59,8 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
   const [picked, setPicked] = useState<LyricsSource[]>([]);
   const [pickedId, setPickedId] = useState<LyricsSource['id'] | null>(null);
   const [found, setFound] = useState<Found | null>(null);
-  /** Timings that Lyrica made for one of the texts. */
-  const [timed, setTimed] = useState<{ id: LyricsSource['id']; lines: SyncedLine[]; name: string } | null>(null);
+  /** Timings (and Singer words) that Lyrica made for one of the texts. */
+  const [timed, setTimed] = useState<Timed | null>(null);
   const [sync, setSync] = useState<Sync>({ status: 'idle', available: true });
   const searchId = useRef(0);
   const alive = useRef(true);
@@ -53,8 +75,16 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
   }, []);
 
   useEffect(() => {
-    if (!active || requested.current) return;
+    // A fresh Plus activation means the server now sends the words it hid
+    // before, so the lyrics must be fetched again once.
+    if (!active || (requested.current && requestedPlus.current === isPlus)) return;
+    if (requested.current && !isPlus) {
+      // Plus may have ended: drop the old words while the locked payload loads.
+      setPrimary((prev) => (prev?.singer ? { ...prev, singer: null, singer_locked: true } : prev));
+      setTimed((prev) => (prev?.singer ? { ...prev, singer: undefined } : prev));
+    }
     requested.current = true;
+    requestedPlus.current = isPlus;
     const params = lyricsQuery(track, usePlayerStore.getState().duration);
     const identity = { title: track.title, artist: track.artist };
     apiService
@@ -75,10 +105,12 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     apiService
       .lyricaStatus(params)
       .then(({ data }) => {
-        if (alive.current) setSync({ ...progressOf(data), available: data.available !== false });
+        if (alive.current) {
+          setSync({ ...progressOf(data), available: data.available !== false, ...singerFlags(data) });
+        }
       })
       .catch(() => {});
-  }, [active, track]);
+  }, [active, track, isPlus]);
 
   const texts = useMemo(
     () => mergeTexts(primary ? [{ ...primary, id: AUTO_ID }] : [], sources, picked, choices),
@@ -97,10 +129,11 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     );
   }, [texts, pickedId, loading]);
 
-  const lines: SyncedLine[] | null = shown?.synced?.length
-    ? shown.synced
-    : shown && timed?.id === shown.id
-      ? timed.lines
+  // A finished Lyrica job replaces the timings of the text it was made for.
+  const lines: SyncedLine[] | null = timed && timed.id === shown?.id
+    ? timed.lines
+    : shown?.synced?.length
+      ? shown.synced
       : null;
 
   const pending = sync.status === 'queued' || sync.status === 'processing';
@@ -116,11 +149,16 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
         const { data } = await apiService.lyricaStatus(params);
         if (!alive.current) return;
         if (data.status === 'done' && data.synced?.length) {
-          setTimed({ id: shownId, lines: data.synced, name: data.name || 'Lyrica' });
-          setSync({ status: 'idle', available: true });
+          setTimed({
+            id: shownId,
+            lines: data.synced,
+            name: data.result_name || data.name || 'Lyrica',
+            singer: data.singer,
+          });
+          setSync({ status: 'idle', available: true, ...singerFlags(data) });
           return;
         }
-        setSync({ ...progressOf(data), available: true });
+        setSync({ ...progressOf(data), available: true, ...singerFlags(data) });
       } catch {
         /* a lost answer is not a failed job */
       }
@@ -142,10 +180,15 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
       });
       if (!alive.current) return;
       if (data.status === 'done' && data.synced?.length) {
-        setTimed({ id: shown.id, lines: data.synced, name: data.name || 'Lyrica' });
-        setSync({ status: 'idle', available: true });
+        setTimed({
+          id: shown.id,
+          lines: data.synced,
+          name: data.result_name || data.name || 'Lyrica',
+          singer: data.singer,
+        });
+        setSync({ status: 'idle', available: true, ...singerFlags(data) });
       } else {
-        setSync({ ...progressOf(data), available: data.available !== false });
+        setSync({ ...progressOf(data), available: data.available !== false, ...singerFlags(data) });
       }
     } catch (e) {
       if (!alive.current) return;
@@ -197,6 +240,13 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     setFound(null);
   };
 
+  // The server sends `singer` only to Plus (or when billing is not open yet).
+  // Active Plus is also watched above so ending it drops any cached words.
+  const rawSinger = timed && timed.id === shown?.id ? timed.singer : shown?.singer;
+  const singer = useMemo(() => normalizeSinger(rawSinger), [rawSinger]);
+  const singerAvailable = Boolean(primary?.singer_available || sync.singerAvailable || singer);
+  const singerLocked = !singer && Boolean(primary?.singer_locked || sync.singerLocked);
+
   return {
     loading: loading && !shown,
     sourcesLoading,
@@ -204,7 +254,12 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     texts,
     shown,
     lines,
-    sourceName: shown && timed?.id === shown.id && !shown.synced?.length ? timed.name : shown?.source,
+    sourceName: shown && timed?.id === shown.id ? timed.name : shown?.source,
+    /** Lyrica Singer v1 word timings, available only with Steeny Plus. */
+    singer,
+    singerName: sync.singerAvailable || primary?.singer_available ? 'Lyrica Singer v1' : null,
+    singerAvailable,
+    singerLocked,
     pick,
     found,
     search,

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { FlatList, Image, Pressable, ScrollView, StyleSheet, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import ScreenState from '@/components/ScreenState';
 import Avatar from '@/components/ui/Avatar';
 import Button from '@/components/ui/Button';
@@ -17,6 +17,7 @@ import { useShellStore } from '@/store/shellStore';
 import { DISPLAY, useTheme, useThemedStyles, type Theme } from '@/theme';
 import type { NewsDetail, NewsItem, Notification } from '@/types';
 import { formatRelative, htmlToPlainText } from '@/utils/format';
+import { notificationAction } from '@/utils/notificationText';
 import { absoluteUrl } from '@/utils/url';
 
 const PAGE = 30;
@@ -26,38 +27,20 @@ interface Page<T> {
   has_more: boolean;
 }
 
-/** What happened, worded as on the site; follows the name. */
-const actionOf = (item: Notification) => {
-  const playlist = item.playlist_name ? ` «${item.playlist_name}»` : '';
-  switch (item.type) {
-    case 'profile_comment':
-      return ' оставил комментарий в вашем профиле';
-    case 'profile_comment_reply':
-      return ' ответил на ваш комментарий в профиле';
-    case 'playlist_comment':
-      return ` оставил комментарий к плейлисту${playlist}`;
-    case 'playlist_comment_reply':
-      return ` ответил на ваш комментарий к плейлисту${playlist}`;
-    case 'playlist_comment_liked':
-      return ` оценил ваш комментарий к плейлисту${playlist}`;
-    case 'playlist_saved':
-      return ` сохранил ваш плейлист${playlist}`;
-    case 'news':
-      return ` опубликовал новость «${item.news_title || 'Новая публикация'}»`;
-    case 'avatar_missing':
-      return ' просит обновить аватар';
-    case 'system':
-      return '';
-    default:
-      return ' совершил новое действие';
-  }
-};
-
 export default function NotificationsScreen() {
   const styles = useThemedStyles(createStyles);
   const setBadge = useShellStore((s) => s.setUnread);
+  const params = useLocalSearchParams<{ news?: string }>();
   const [tab, setTab] = useState<'all' | 'news'>('all');
-  const [newsId, setNewsId] = useState<number | null>(null);
+  const routeNews = Number(params.news);
+  const routeNewsId = Number.isFinite(routeNews) && routeNews > 0 ? routeNews : null;
+  // News opened from the list remembers which route param was current when it
+  // was tapped, so a new push tap with another `news=<id>` takes over.
+  const [pickedNews, setPickedNews] = useState<{ id: number; route: number | null } | null>(null);
+  const [dismissedRouteNews, setDismissedRouteNews] = useState<number | null>(null);
+  const pickedNewsId = pickedNews && pickedNews.route === routeNewsId ? pickedNews.id : null;
+  const newsId =
+    pickedNewsId ?? (routeNewsId !== null && routeNewsId !== dismissedRouteNews ? routeNewsId : null);
   const loadingMore = useRef(false);
 
   const openTab = useOpenTab();
@@ -127,7 +110,7 @@ export default function NotificationsScreen() {
   const open = (item: Notification) => {
     if (!item.read) markRead(item.id);
     if (item.type === 'news' && item.news_id) {
-      setNewsId(item.news_id);
+      setPickedNews({ id: item.news_id, route: routeNewsId });
     } else if (item.type === 'avatar_missing') {
       openTab('profile');
     } else if (item.playlist_id) {
@@ -137,7 +120,17 @@ export default function NotificationsScreen() {
     }
   };
 
-  if (newsId !== null) return <NewsPage id={newsId} onBack={() => setNewsId(null)} />;
+  if (newsId !== null) {
+    return (
+      <NewsPage
+        id={newsId}
+        onBack={() => {
+          setPickedNews(null);
+          setDismissedRouteNews(routeNewsId);
+        }}
+      />
+    );
+  }
 
   return (
     <Pane
@@ -210,7 +203,11 @@ export default function NotificationsScreen() {
             onEndReachedThreshold={0.4}
             onEndReached={moreNews}
             renderItem={({ item, index }) => (
-              <NewsCard item={item} lead={index === 0} onPress={() => setNewsId(item.id)} />
+              <NewsCard
+                item={item}
+                lead={index === 0}
+                onPress={() => setPickedNews({ id: item.id, route: routeNewsId })}
+              />
             )}
             ListFooterComponent={
               news.data?.has_more ? (
@@ -247,7 +244,7 @@ function Row({ item, onPress }: { item: Notification; onPress: () => void }) {
       <View style={styles.rowText}>
         <Text style={[styles.action, !item.read && styles.actionUnread]}>
           <Text style={styles.actor}>{item.actor_name || 'Steeny'}</Text>
-          {actionOf(item)}
+          {notificationAction(item)}
         </Text>
         {item.preview ? (
           <Text style={styles.preview} numberOfLines={3}>

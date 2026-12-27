@@ -15,12 +15,14 @@ import {
 } from '@/services/updater';
 import { useAuthGuard } from '@/hooks/useAuthGuard';
 import { useHeartbeat } from '@/hooks/useHeartbeat';
+import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { useAuthStore } from '@/store/authStore';
 import { usePlayerStore } from '@/store/playerStore';
 import { useConnectStore } from '@/store/connectStore';
 import { useAddToPlaylistStore } from '@/store/addToPlaylistStore';
 import { useShellStore } from '@/store/shellStore';
 import { useThemeStore } from '@/store/themeStore';
+import { useSingerStore } from '@/store/singerStore';
 import { useTheme } from '@/theme';
 import { FONT_FILES } from '@/theme/fonts';
 import { MAX_FRAME } from '@/hooks/useFrameWidth';
@@ -41,6 +43,7 @@ const BADGE_REFRESH_MS = 120_000;
 export default function RootLayout() {
   useAuthGuard();
   useHeartbeat();
+  usePushNotifications();
   const addToPlaylist = useAddToPlaylistStore();
   const theme = useTheme();
   const user = useAuthStore((s) => s.user);
@@ -55,6 +58,7 @@ export default function RootLayout() {
   // Restore the saved appearance before the first paint of themed screens.
   useEffect(() => {
     useThemeStore.getState().hydrate().catch(() => {});
+    useSingerStore.getState().hydrate().catch(() => {});
   }, []);
 
   // Best-effort GitHub release check a few seconds after launch, so it never

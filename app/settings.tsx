@@ -39,6 +39,18 @@ const GROUPS: { title: string; items: Item[] }[] = [
         description: 'Готовые стили, цвета и списки',
         href: '/settings/appearance',
       },
+      {
+        icon: 'sparkle',
+        label: 'Подсветка слов',
+        description: 'Lyrica Singer v1 · эффект, контраст, сдвиг',
+        href: '/settings/singer',
+      },
+      {
+        icon: 'bell',
+        label: 'Уведомления',
+        description: 'События, ответы и поддержка',
+        href: '/settings/notifications',
+      },
       { icon: 'wave', label: 'Настройка волны', description: 'Откуда брать музыку', href: '/wave-settings' },
       { icon: 'folder', label: 'Папки', description: 'Плейлисты по папкам', href: '/folders' },
       { icon: 'download', label: 'Обновления', description: 'Версия приложения', href: '/settings/updates' },

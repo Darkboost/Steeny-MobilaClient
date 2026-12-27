@@ -373,6 +373,16 @@ export interface ExternalPlaylistImportResponse {
   skipped: number;
 }
 
+/** Attachment returned by the support chat backend (`support_files._file`). */
+export interface SupportFile {
+  id: number;
+  name: string;
+  mime: string;
+  size: number;
+  /** Images the browser/app may preview inline; everything else downloads. */
+  inline: boolean;
+}
+
 /** GET /api/support/chats — listener-side support conversations. */
 export interface SupportMessage {
   id: number;
@@ -382,8 +392,8 @@ export interface SupportMessage {
   read_at: Nullable<string>;
   staff_user_id?: Nullable<number>;
   staff_name?: Nullable<string>;
-  kind?: 'message' | 'close_request';
-  files?: unknown[];
+  kind?: string;
+  files?: SupportFile[];
 }
 
 export interface SupportTicket {
@@ -396,8 +406,12 @@ export interface SupportTicket {
   can_close: boolean;
   message_count: number;
   unread: number;
+  escalated?: { at: Nullable<string>; by: Nullable<string> } | null;
+  handled?: boolean;
+  can_escalate?: boolean;
   last_message: {
     author: 'user' | 'staff';
+    kind?: string;
     preview: string;
     created_at: Nullable<string>;
     read: boolean;
@@ -407,11 +421,14 @@ export interface SupportTicket {
 export interface SupportChatsResponse {
   tickets: SupportTicket[];
   unread: number;
+  /** False when the backend has no file storage configured. */
+  uploads?: boolean;
 }
 
 export interface SupportThreadResponse {
   ticket: SupportTicket;
   messages: SupportMessage[];
+  uploads?: boolean;
 }
 
 /** GET/PATCH /api/me/profile-card */
@@ -626,6 +643,24 @@ export interface SearchLocalResponse {
   users: UserSearchCard[];
 }
 
+/** One word of Lyrica Singer v1: [start, end, text] in seconds. */
+export type SingerWord = [number, number, string];
+
+/** One word-timed line of Lyrica Singer v1. */
+export interface SingerLine {
+  text: string;
+  start: number;
+  end: number;
+  words: SingerWord[];
+}
+
+/** `singer` of /api/lyrics and /api/lyrics/lyrica — sent to Steeny Plus only. */
+export interface SingerDocument {
+  version: number;
+  model?: string;
+  lines: SingerLine[];
+}
+
 export interface LyricsResponse {
   found: boolean;
   /** Normalized server-side to [[seconds, text], ...] - never raw LRC. */
@@ -646,12 +681,19 @@ export interface LyricsResponse {
   duration?: number;
   /** True when the timings came out of the Lyrica synchronizer. */
   ai_synced?: boolean;
+  /** Lyrica Singer v1: every word's timing, for Steeny Plus alone. */
+  singer?: Nullable<SingerDocument>;
+  /** The song has Singer words (also set when they are locked behind Plus). */
+  singer_available?: boolean;
+  /** The listener is not Plus, so the server hid the words. */
+  singer_locked?: boolean;
 }
 
 /** POST/GET /api/lyrics/lyrica — Lyrica v1 lyric synchronization. */
 export interface LyricaSyncResponse {
   model?: string;
   name?: string;
+  singer_name?: string;
   status: 'idle' | 'queued' | 'processing' | 'done' | 'error' | 'unavailable';
   available: boolean;
   plus?: boolean;
@@ -667,6 +709,21 @@ export interface LyricaSyncResponse {
   progress?: number;
   synced?: Nullable<[number, string][]>;
   match_ratio?: number;
+  result_model?: string;
+  result_name?: string;
+  singer?: Nullable<SingerDocument>;
+  singer_available?: boolean;
+  singer_locked?: boolean;
+}
+
+/** GET /api/subscription — only `pay_url` is needed to open the Plus checkout. */
+export interface SubscriptionStatus {
+  plan: 'plus' | 'free';
+  active: boolean;
+  pay_url?: Nullable<string>;
+  checkout_available?: boolean;
+  billing_enabled?: boolean;
+  trial_available?: boolean;
 }
 
 /** One alternative lyrics version offered by the source picker. */
