@@ -83,7 +83,8 @@
           "backgroundColor": "#000000"
         }
       ],
-      "expo-video"
+      "expo-video",
+      "./plugins/withBouncyCastlePin"
     ],
     "extra": {
       "eas": {
