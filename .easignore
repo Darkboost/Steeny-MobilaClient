@@ -1,0 +1,60 @@
+﻿# Based on .gitignore, but also excludes large local folders not needed for EAS build.
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+# generated native folders
+/ios
+/android
+
+# local build artifacts
+/build-local/
+
+# local Claude files
+.myclaude/
+
+# agent / developer-only files
+AGENTS.md
+BACKEND_REQUIREMENTS.md
+EAS.md
+TESTING.md
+QUICKSTART.md
+ref/
+
+# large local-only folders (not part of the app build)
+backend/
+rework/
+.git/
