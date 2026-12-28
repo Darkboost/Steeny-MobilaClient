@@ -4,12 +4,15 @@ import BottomSheet from '@/components/BottomSheet';
 import Button from '@/components/ui/Button';
 import Icon from '@/components/ui/Icon';
 import Press from '@/components/ui/Press';
+import Tabs, { type TabItem } from '@/components/ui/Tabs';
 import { Text, TextInput } from '@/components/ui/Text';
 import type { Lyrics } from '@/hooks/useLyrics';
 import { useTheme, useThemedStyles, withAlpha, type Theme } from '@/theme';
 import type { LyricsSource, PlayableTrack } from '@/types';
 import { formatDuration } from '@/utils/format';
 import { isLyricsModelName, LYRICA_NAME, previewOf } from '@/utils/lyrics';
+
+type Filter = 'all' | 'synced' | 'plain';
 
 interface Props {
   visible: boolean;
@@ -39,6 +42,7 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
   const theme = useTheme();
   const styles = useThemedStyles(createStyles);
   const { texts, shown, found, sourcesLoading, pick, search, clearSearch, sync } = lyrics;
+  const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState(() => [track.artist, track.title].filter(Boolean).join(' — '));
   const pending = sync.pending;
   const shownPending = pending && (!sync.targetId || sync.targetId === shown?.id);
@@ -65,6 +69,16 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
       onPress: () => sync.startText(text),
     };
   };
+
+  const tabs: TabItem<Filter>[] = [
+    { key: 'all', label: 'Все' },
+    { key: 'synced', label: 'Синхронные' },
+    { key: 'plain', label: 'Не синхронные' },
+  ];
+  const visibleTexts = texts.filter((text) => {
+    if (filter === 'all') return true;
+    return filter === 'synced' ? sync.isSynced(text) : !sync.isSynced(text);
+  });
 
   const choose = (text: LyricsSource) => {
     pick(text);
@@ -143,11 +157,16 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
         </>
       ) : null}
 
+      {texts.length > 1 ? (
+        <View style={styles.tabs}>
+          <Tabs items={tabs} value={filter} onChange={setFilter} />
+        </View>
+      ) : null}
       <View style={styles.head}>
         <Text style={styles.caption}>Тексты этого трека</Text>
-        <Text style={styles.caption}>{texts.length}</Text>
+        <Text style={styles.caption}>{visibleTexts.length}</Text>
       </View>
-      {texts.map((text) => (
+      {visibleTexts.map((text) => (
         <Card
           key={text.id}
           text={text}
@@ -161,8 +180,12 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
           <ActivityIndicator color={theme.accent} size="small" />
           <Text style={styles.note}>Ищем ещё тексты…</Text>
         </View>
-      ) : texts.length === 0 ? (
-        <Text style={styles.note}>Для этого трека ничего не нашлось. Попробуйте поиск выше.</Text>
+      ) : visibleTexts.length === 0 ? (
+        <Text style={styles.note}>
+          {texts.length
+            ? 'С таким фильтром текстов нет'
+            : 'Для этого трека ничего не нашлось. Попробуйте поиск выше.'}
+        </Text>
       ) : null}
     </BottomSheet>
   );
@@ -278,6 +301,7 @@ const createStyles = (t: Theme) =>
     topSync: { marginTop: 10, alignItems: 'flex-start', gap: 6 },
     topSyncButton: { paddingHorizontal: 16 },
     syncError: { color: t.danger, fontSize: 12.5, lineHeight: 17 },
+    tabs: { marginTop: 14, marginHorizontal: -18 },
     head: {
       flexDirection: 'row',
       alignItems: 'center',
