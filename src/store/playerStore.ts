@@ -503,9 +503,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
     }
 
+    // A pause / buffer event arrives without a timestamp: keep the clock where
+    // it had progressed to instead of snapping back to the last 1 s progress event.
+    const paused = s.playing === false && s.currentTime === undefined && current.isPlaying;
     set({
       isPlaying: s.playing ?? current.isPlaying,
-      position: s.currentTime ?? current.position,
+      position: s.currentTime ?? (paused ? playbackPositionNow() : current.position),
       duration: nextDuration,
       isBuffering: s.isBuffering ?? false,
       ...(s.playing ? { playbackError: null } : {}),
@@ -1072,6 +1075,40 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
   };
 });
+
+/** Native progress events arrive once a second; allow one interval plus slack. */
+const CLOCK_EXTRAPOLATION_S = 1.25;
+
+let clockPosition = usePlayerStore.getState().position;
+let clockAt = Date.now();
+let clockPlaying = usePlayerStore.getState().isPlaying;
+let clockTrack = usePlayerStore.getState().currentTrack?.key ?? null;
+
+usePlayerStore.subscribe((state) => {
+  const track = state.currentTrack?.key ?? null;
+  if (
+    state.position !== clockPosition ||
+    state.isPlaying !== clockPlaying ||
+    track !== clockTrack
+  ) {
+    clockPosition = state.position;
+    clockAt = Date.now();
+    clockPlaying = state.isPlaying;
+    clockTrack = track;
+  }
+});
+
+/**
+ * Playback time between progress events: while playing, the last reported
+ * position is carried on with the wall clock. Mirrors the web player's
+ * `singerTime`, capped so a stalled stream cannot run away.
+ */
+export function playbackPositionNow(): number {
+  const state = usePlayerStore.getState();
+  if (!state.isPlaying || state.isBuffering) return state.position;
+  const elapsed = Math.max(0, (Date.now() - clockAt) / 1000);
+  return clockPosition + Math.min(CLOCK_EXTRAPOLATION_S, elapsed);
+}
 
 const PLAYBACK_STORAGE_KEY = 'steeny_playback_state';
 

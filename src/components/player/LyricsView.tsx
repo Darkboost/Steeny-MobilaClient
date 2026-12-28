@@ -1,5 +1,16 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, type LayoutChangeEvent, ScrollView, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Animated,
+  Easing,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type TextStyle,
+} from 'react-native';
 import { router } from 'expo-router';
 import LyricsSheet from '@/components/player/LyricsSheet';
 import SingerWords from '@/components/player/SingerWords';
@@ -8,19 +19,41 @@ import Cover from '@/components/ui/Cover';
 import Icon from '@/components/ui/Icon';
 import Press from '@/components/ui/Press';
 import { Text } from '@/components/ui/Text';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { useLyrics, type Lyrics } from '@/hooks/useLyrics';
-import { usePlayerStore } from '@/store/playerStore';
+import { playbackPositionNow, usePlayerStore } from '@/store/playerStore';
 import { useSingerStore } from '@/store/singerStore';
 import { DISPLAY, MEDIA_INK, useTheme, useThemedStyles, withAlpha, type Theme } from '@/theme';
 import type { PlayableTrack, SingerDocument, SingerLine } from '@/types';
+import { blurStyle } from '@/utils/blur';
+import { cubicBezier } from '@/utils/easing';
 import { lineAt, LYRICA_NAME, type SyncedLine } from '@/utils/lyrics';
 import { openPlusCheckout } from '@/utils/plus';
-import { matchSingerLines, singerLineOpacity, type SingerSettings } from '@/utils/singer';
+import {
+  matchSingerLines,
+  singerLineLook,
+  type SingerLineLook,
+  type SingerSettings,
+} from '@/utils/singer';
 
 /** After a manual scroll the words wait this long before returning to the line that sounds. */
 const HOLD_MS = 5000;
-/** Word fill tick; native playback progress events arrive about once a second. */
-const WORD_TICK_MS = 40;
+/** Word fill / line switch tick; native playback progress events arrive about once a second. */
+const CLOCK_TICK_MS = 33;
+/** The line transition from player.css: `.4s ease` for colour, filter, transform, glow. */
+const LINE_TRANSITION_MS = 400;
+const LINE_EASE = cubicBezier(0.25, 0.1, 0.25, 1);
+/** `fpLineIn` and `fpLyricsIn` use the same decelerating curve. */
+const ENTER_EASE = Easing.bezier(0.22, 1, 0.36, 1);
+const LINE_ENTER_MS = 550;
+const LINE_ENTER_SHIFT = 22;
+const LINE_STAGGER_MS = 35;
+const LINE_STAGGER_MAX_MS = 500;
+const LYRICS_ENTER_MS = 500;
+const LYRICS_ENTER_SHIFT = 26;
+const LYRICS_ENTER_SCALE = 0.975;
+const LINE_GLOW_RADIUS = 26;
+const LINE_FONT_SIZE = 22;
 
 interface Props {
   track: PlayableTrack;
@@ -173,36 +206,149 @@ function Missing({ lyrics, onSearch }: { lyrics: Lyrics; onSearch: () => void })
   );
 }
 
-/** Interpolates the playback clock between the player's progress events so the
- *  current word fills smoothly instead of jumping once a second. */
-function useWordClock(active: boolean): number {
-  const [time, setTime] = useState(() => usePlayerStore.getState().position);
+const lerp = (from: number, to: number, t: number) => from + (to - from) * t;
+
+/** An eased line style that moves to its target the way the site's CSS
+ *  transition does, instead of snapping between active and idle looks. */
+function useLineLook(target: SingerLineLook, reducedMotion: boolean): SingerLineLook {
+  const { alpha, blur, glow, scale } = target;
+  const [look, setLook] = useState<SingerLineLook>(target);
+  const current = useRef<SingerLineLook>(target);
+  const frame = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!active) return;
-    let base = usePlayerStore.getState().position;
-    let baseAt = Date.now();
+    const to: SingerLineLook = { alpha, blur, glow, scale };
+    const from = current.current;
+    const same =
+      Math.abs(from.alpha - alpha) < 1e-3 &&
+      Math.abs(from.blur - blur) < 1e-3 &&
+      Math.abs(from.glow - glow) < 1e-3 &&
+      Math.abs(from.scale - scale) < 1e-3;
+    if (frame.current !== null) {
+      cancelAnimationFrame(frame.current);
+      frame.current = null;
+    }
+    if (reducedMotion || same) {
+      current.current = to;
+      if (!same || reducedMotion) setLook(to);
+      return;
+    }
+    const startedAt = Date.now();
+    const step = () => {
+      const progress = Math.min(1, (Date.now() - startedAt) / LINE_TRANSITION_MS);
+      const k = LINE_EASE(progress);
+      const next: SingerLineLook = {
+        alpha: lerp(from.alpha, alpha, k),
+        blur: lerp(from.blur, blur, k),
+        glow: lerp(from.glow, glow, k),
+        scale: lerp(from.scale, scale, k),
+      };
+      current.current = next;
+      setLook(next);
+      frame.current = progress < 1 ? requestAnimationFrame(step) : null;
+    };
+    frame.current = requestAnimationFrame(step);
+    return () => {
+      if (frame.current !== null) {
+        cancelAnimationFrame(frame.current);
+        frame.current = null;
+      }
+    };
+  }, [alpha, blur, glow, scale, reducedMotion]);
 
+  return look;
+}
+
+/** Extrapolated playback position sampled at the clock tick. */
+function usePlaybackTime(): number {
+  const [time, setTime] = useState(() => playbackPositionNow());
+
+  useEffect(() => {
+    const update = () => {
+      const next = playbackPositionNow();
+      setTime((prev) => (Math.abs(next - prev) >= 0.01 ? next : prev));
+    };
+    update();
     const unsubscribe = usePlayerStore.subscribe((state, prev) => {
-      if (state.position !== prev.position || state.isPlaying !== prev.isPlaying) {
-        base = state.position;
-        baseAt = Date.now();
-        setTime(base);
+      if (
+        state.position !== prev.position ||
+        state.isPlaying !== prev.isPlaying ||
+        state.currentTrack?.key !== prev.currentTrack?.key
+      ) {
+        update();
       }
     });
     const timer = setInterval(() => {
-      if (!usePlayerStore.getState().isPlaying) return;
-      const next = base + (Date.now() - baseAt) / 1000;
-      setTime((prev) => (Math.abs(next - prev) >= 0.02 ? next : prev));
-    }, WORD_TICK_MS);
-
+      if (usePlayerStore.getState().isPlaying) update();
+    }, CLOCK_TICK_MS);
     return () => {
       clearInterval(timer);
       unsubscribe();
     };
-  }, [active]);
+  }, []);
 
   return time;
+}
+
+/** Index of the line that sounds at the extrapolated playback position. Only
+ *  re-renders when the active line changes, not on every clock tick. */
+function useActiveLine(times: SyncedLine[]): number {
+  const [active, setActive] = useState(() => lineAt(times, playbackPositionNow()));
+
+  useEffect(() => {
+    const update = () => {
+      const next = lineAt(times, playbackPositionNow());
+      setActive((prev) => (prev === next ? prev : next));
+    };
+    update();
+    const unsubscribe = usePlayerStore.subscribe((state, prev) => {
+      if (
+        state.position !== prev.position ||
+        state.isPlaying !== prev.isPlaying ||
+        state.currentTrack?.key !== prev.currentTrack?.key
+      ) {
+        update();
+      }
+    });
+    const timer = setInterval(() => {
+      if (usePlayerStore.getState().isPlaying) update();
+    }, CLOCK_TICK_MS);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+    };
+  }, [times]);
+
+  return active;
+}
+
+function WordPlayer({
+  line,
+  settings,
+  shift,
+  accent,
+  textStyle,
+  reducedMotion,
+}: {
+  line: SingerLine;
+  settings: SingerSettings;
+  shift: number;
+  accent: string;
+  textStyle: TextStyle;
+  reducedMotion: boolean;
+}) {
+  const time = usePlaybackTime();
+  return (
+    <SingerWords
+      line={line}
+      time={time - shift}
+      settings={settings}
+      fontSize={LINE_FONT_SIZE}
+      accent={accent}
+      textStyle={textStyle}
+      reducedMotion={reducedMotion}
+    />
+  );
 }
 
 /** Karaoke: the line that sounds stays in the middle of the window, and with
@@ -217,6 +363,8 @@ function SyncedLines({
   settings: SingerSettings;
 }) {
   const styles = useThemedStyles(createStyles);
+  const theme = useTheme();
+  const reducedMotion = useReducedMotion();
   const seekTo = usePlayerStore((s) => s.seekTo);
   const scroll = useRef<ScrollView | null>(null);
   const offsets = useRef<Record<number, { y: number; height: number }>>({});
@@ -228,9 +376,10 @@ function SyncedLines({
     () => (settings.enabled ? matchSingerLines(lines, singer) : []),
     [lines, singer, settings.enabled],
   );
+  const hasWords = matched.some(Boolean);
   // A line starts with its first word, and moving the words moves that switch
   // too (mirrors the web player's `lyricsTimes`).
-  const shift = settings.offset / 1000;
+  const shift = hasWords ? settings.offset / 1000 : 0;
   const times = useMemo<SyncedLine[]>(
     () => lines.map(([at, text], i) => [
       (matched[i] ? Math.min(at, matched[i]!.start) : at) + shift,
@@ -238,9 +387,44 @@ function SyncedLines({
     ]),
     [lines, matched, shift],
   );
-  const active = usePlayerStore((s) => lineAt(times, s.position));
-  const hasWords = matched.some(Boolean);
-  const time = useWordClock(hasWords);
+  const active = useActiveLine(times);
+
+  const enter = useMemo(() => new Animated.Value(reducedMotion ? 1 : 0), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (reducedMotion) {
+      enter.stopAnimation();
+      enter.setValue(1);
+      return;
+    }
+    const animation = Animated.timing(enter, {
+      toValue: 1,
+      duration: LYRICS_ENTER_MS,
+      easing: ENTER_EASE,
+      useNativeDriver: Platform.OS !== 'web',
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [enter, reducedMotion]);
+  const enterStyle = useMemo(
+    () => ({
+      opacity: enter,
+      transform: [
+        {
+          translateY: enter.interpolate({
+            inputRange: [0, 1],
+            outputRange: [LYRICS_ENTER_SHIFT, 0],
+          }),
+        },
+        {
+          scale: enter.interpolate({
+            inputRange: [0, 1],
+            outputRange: [LYRICS_ENTER_SCALE, 1],
+          }),
+        },
+      ],
+    }),
+    [enter],
+  );
 
   const focus = useCallback((index: number) => {
     const line = offsets.current[Math.max(0, index)];
@@ -265,58 +449,69 @@ function SyncedLines({
   const hold = useCallback(() => {
     holdUntil.current = Date.now() + HOLD_MS;
     if (holdTimer.current) clearTimeout(holdTimer.current);
-    holdTimer.current = setTimeout(
-      () => focus(lineAt(times, usePlayerStore.getState().position)),
-      HOLD_MS,
-    );
+    holdTimer.current = setTimeout(() => {
+      holdTimer.current = null;
+      focus(lineAt(times, playbackPositionNow()));
+    }, HOLD_MS);
   }, [focus, times]);
 
   const onLinePress = useCallback(
     (at: number) => {
       holdUntil.current = 0;
-      seekTo(at);
+      if (holdTimer.current) {
+        clearTimeout(holdTimer.current);
+        holdTimer.current = null;
+      }
+      const position = Math.max(0, at - 0.15);
+      seekTo(position);
+      focus(lineAt(times, position));
     },
-    [seekTo],
+    [focus, seekTo, times],
   );
 
   const onLineLayout = useCallback(
     (index: number, box: { y: number; height: number }) => {
       offsets.current[index] = box;
       // The words may open in the middle of the song.
-      if (index === lineAt(times, usePlayerStore.getState().position)) focus(index);
+      if (index === lineAt(times, playbackPositionNow())) focus(index);
     },
     [focus, times],
   );
 
   return (
-    <ScrollView
-      ref={scroll}
-      style={styles.grow}
-      contentContainerStyle={styles.synced}
-      showsVerticalScrollIndicator={false}
-      onLayout={({ nativeEvent }) => {
-        viewport.current = nativeEvent.layout.height;
-      }}
-      onScrollBeginDrag={hold}
-      onScrollEndDrag={hold}
-    >
-      {lines.map(([at, line], index) => (
-        <LyricLine
-          key={`${at}-${index}`}
-          at={at}
-          index={index}
-          text={line}
-          active={index === active}
-          opacity={singerLineOpacity(settings, index === active, index === active + 1)}
-          words={matched[index] ?? null}
-          time={index === active ? time - shift : null}
-          settings={settings}
-          styles={styles}
-          onPress={onLinePress}
-          onLayout={onLineLayout}
-        />
-      ))}
-    </ScrollView>
+    <Animated.View style={[styles.grow, enterStyle]}>
+      <ScrollView
+        ref={scroll}
+        style={styles.grow}
+        contentContainerStyle={styles.synced}
+        showsVerticalScrollIndicator={false}
+        onLayout={({ nativeEvent }) => {
+          viewport.current = nativeEvent.layout.height;
+        }}
+        onScrollBeginDrag={hold}
+        onScrollEndDrag={hold}
+      >
+        {lines.map(([at, line], index) => (
+          <LyricLine
+            key={`${at}-${index}`}
+            at={at}
+            index={index}
+            text={line}
+            active={index === active}
+            next={active >= 0 && index === active + 1}
+            singerOn={hasWords}
+            words={matched[index] ?? null}
+            shift={shift}
+            settings={settings}
+            accent={theme.accent}
+            styles={styles}
+            reducedMotion={reducedMotion}
+            onPress={onLinePress}
+            onLayout={onLineLayout}
+          />
+        ))}
+      </ScrollView>
+    </Animated.View>
   );
 }
 
@@ -325,30 +520,100 @@ interface LineProps {
   index: number;
   text: string;
   active: boolean;
-  opacity: number;
+  next: boolean;
+  singerOn: boolean;
   words: SingerLine | null;
-  time: number | null;
+  shift: number;
   settings: SingerSettings;
+  accent: string;
   styles: ReturnType<typeof createStyles>;
+  reducedMotion: boolean;
   onPress: (at: number) => void;
   onLayout: (index: number, box: { y: number; height: number }) => void;
 }
 
 const LyricLine = memo(function LyricLine({
-  at, index, text, active, opacity, words, time, settings, styles, onPress, onLayout,
+  at, index, text, active, next, singerOn, words, shift, settings, accent, styles,
+  reducedMotion, onPress, onLayout,
 }: LineProps) {
+  const enter = useMemo(() => new Animated.Value(reducedMotion ? 1 : 0), []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (reducedMotion) {
+      enter.stopAnimation();
+      enter.setValue(1);
+      return;
+    }
+    const animation = Animated.timing(enter, {
+      toValue: 1,
+      duration: LINE_ENTER_MS,
+      delay: Math.min(index * LINE_STAGGER_MS, LINE_STAGGER_MAX_MS),
+      easing: ENTER_EASE,
+      useNativeDriver: Platform.OS !== 'web',
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [enter, index, reducedMotion]);
+  const enterStyle = useMemo(
+    () => ({
+      opacity: enter,
+      transform: [
+        {
+          translateY: enter.interpolate({
+            inputRange: [0, 1],
+            outputRange: [LINE_ENTER_SHIFT, 0],
+          }),
+        },
+      ],
+    }),
+    [enter],
+  );
+
+  const target = singerLineLook(settings, active, next, singerOn, words !== null);
+  const look = useLineLook(target, reducedMotion);
+  const blur = blurStyle(look.blur);
+
+  const plainStyle: TextStyle = { color: withAlpha(MEDIA_INK, look.alpha) };
+  if (look.glow > 0.005) {
+    plainStyle.textShadowColor = withAlpha(accent, 0.4 * look.glow);
+    plainStyle.textShadowRadius = LINE_GLOW_RADIUS;
+    plainStyle.textShadowOffset = { width: 0, height: 0 };
+  }
+
   return (
-    <Text
-      onPress={() => onPress(at)}
-      onLayout={({ nativeEvent }: LayoutChangeEvent) => onLayout(index, nativeEvent.layout)}
-      style={[styles.line, { opacity }]}
+    <Animated.View
+      style={enterStyle}
+      onLayout={({ nativeEvent }: LayoutChangeEvent) => onLayout(index, {
+        y: nativeEvent.layout.y,
+        height: nativeEvent.layout.height,
+      })}
     >
-      {words ? (
-        <SingerWords line={words} time={time} settings={settings} />
-      ) : (
-        text || '♪'
-      )}
-    </Text>
+      <Pressable
+        onPress={() => onPress(at)}
+        style={[
+          styles.line,
+          blur,
+          {
+            transform: [{ scale: look.scale }],
+            transformOrigin: 'left center',
+          },
+        ]}
+      >
+        {active && words ? (
+          <WordPlayer
+            line={words}
+            settings={settings}
+            shift={shift}
+            accent={accent}
+            textStyle={styles.lineText}
+            reducedMotion={reducedMotion}
+          />
+        ) : (
+          <Text style={[styles.lineText, plainStyle]}>
+            {words ? words.words.map(([, , word]) => word).join(' ') : text || '♪'}
+          </Text>
+        )}
+      </Pressable>
+    </Animated.View>
   );
 });
 
@@ -415,11 +680,15 @@ const createStyles = (t: Theme) =>
     unsynced: { flexGrow: 1, justifyContent: 'center', paddingVertical: 20 },
     plain: { color: withAlpha(MEDIA_INK, 0.92), fontSize: 16, lineHeight: 26, fontWeight: '700' },
     line: {
+      paddingVertical: 8,
+      paddingHorizontal: 4,
+      borderRadius: 14,
+    },
+    lineText: {
       color: MEDIA_INK,
       fontFamily: DISPLAY,
-      fontSize: 22,
+      fontSize: LINE_FONT_SIZE,
       lineHeight: 30,
-      paddingVertical: 8,
     },
     missing: { alignItems: 'center', gap: 14 },
     note: { color: withAlpha(MEDIA_INK, 0.74), fontSize: 14, lineHeight: 20, textAlign: 'center' },

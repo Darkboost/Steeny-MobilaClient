@@ -1,5 +1,6 @@
 import type { SingerDocument, SingerLine, SingerWord } from '@/types';
 import { withAlpha } from '@/utils/color';
+import { cubicBezier } from '@/utils/easing';
 import type { SyncedLine } from '@/utils/lyrics';
 
 /** Lyrica Singer v1: per-word timings aligned to the player's synced lines.
@@ -18,6 +19,15 @@ export const SINGER_DIM: Record<SingerContrast, number> = { soft: 0.52, normal: 
 export const SINGER_OFFSET_LIMIT = 500;
 /** A word held at least this long swells while it sounds. */
 export const SINGER_LONG_WORD = 0.9;
+
+// The site's CSS transitions, kept as the same curves so both clients move alike.
+const EASE = cubicBezier(0.25, 0.1, 0.25, 1);
+const EASE_OUT = cubicBezier(0, 0, 0.58, 1);
+const EASE_SW = cubicBezier(0.2, 0.8, 0.2, 1);
+const EASE_SUSTAIN = cubicBezier(0.3, 0, 0.2, 1);
+const EASE_POP = cubicBezier(0.2, 0.9, 0.3, 1.35);
+
+const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
 export interface SingerSettings {
   enabled: boolean;
@@ -182,6 +192,9 @@ export interface SingerWordLook {
   scale?: number;
   translateY?: number;
   opacity?: number;
+  blur?: number;
+  /** 0–1: how much of the current word is lit by the sweeping fill effects. */
+  fill?: number;
 }
 
 /** How one word looks at `time` under the chosen Singer effect and look.
@@ -202,87 +215,151 @@ export const singerWordLook = (
 
   const state = singerLineState(words, time);
   const [start, end] = words[index];
-  const duration = Math.max(0.12, Math.min(4, end - start));
+  const real = Math.max(0, end - start);
+  const duration = Math.max(0.12, Math.min(4, real));
   const sung = index < state.sung;
   const now = index === state.current;
   const p = state.progress;
+  const effect = settings.effect;
+  const elapsed = time - start;
 
   const look: SingerWordLook = { color: dimColor };
-  if (sung || now) {
-    let fill = 1;
+
+  // Words still to come: only «Дымка» draws them out of focus.
+  if (!sung && !now) {
+    if (effect === 'haze' && !reducedMotion) {
+      look.opacity = 0.55;
+      look.blur = 3;
+      look.translateY = 0.12 * em;
+    }
+    return look;
+  }
+
+  // Colour, or the lit share of a sweeping fill. The CSS gradient moves its
+  // bright front from ‑18% to 118% of the word (its midpoint is used here).
+  if (effect === 'fill' || effect === 'lift' || effect === 'neon') {
     if (now) {
-      if (settings.effect === 'fade') {
+      const front = clamp01(p * 1.18 - 0.09);
+      if (front >= 0.999) look.color = ink;
+      else if (front > 0.001) look.fill = front;
+    } else {
+      look.color = ink;
+    }
+  } else {
+    let k = 1;
+    if (!reducedMotion) {
+      if (effect === 'fade') {
         // The whole word brightens over its first moments.
-        fill = Math.min(1, (time - start) / Math.min(duration, 0.32));
-      } else if (settings.effect === 'pop') {
-        fill = 1;
-      } else if (settings.effect === 'haze') {
-        fill = Math.min(1, p / 0.35);
+        k = EASE_OUT(clamp01(elapsed / Math.min(duration, 0.32)));
+      } else if (effect === 'haze') {
+        k = EASE_OUT(clamp01(elapsed / 0.3));
       } else {
-        // «Заливка», «Подъём», «Неон»: light moves through the word.
-        fill = p;
+        // «Пульс»: the colour eases in while the word pops.
+        k = EASE(clamp01(elapsed / 0.45));
       }
     }
-    look.color = withAlpha(ink, dim + (1 - dim) * Math.max(0, Math.min(1, fill)));
+    look.color = withAlpha(ink, dim + (1 - dim) * k);
+  }
 
-    if (sung || settings.effect === 'fade' || settings.effect === 'pop' || fill >= 1) {
-      if (settings.effect === 'neon') {
-        look.glow = withAlpha(accent, sung ? 0.75 : 0.85);
-        look.glowRadius = sung ? 10 : 9;
-      } else if (settings.glow && sung) {
-        look.glow = withAlpha(accent, 0.5);
-        look.glowRadius = 12;
-      }
-    } else if (now && settings.effect === 'neon') {
-      look.glow = withAlpha(accent, 0.85);
-      look.glowRadius = 9;
+  // «Неон» always glows; «Свечение спетых слов» fades in as the word is sung.
+  if (effect === 'neon') {
+    look.glow = withAlpha(accent, now ? 0.85 : 0.75);
+    look.glowRadius = now ? 7 : 12;
+  } else if (settings.glow && sung) {
+    const k = reducedMotion ? 1 : EASE(clamp01((time - end) / 0.35));
+    if (k > 0.01) {
+      look.glow = withAlpha(accent, 0.5 * k);
+      look.glowRadius = 16;
     }
   }
 
   if (reducedMotion) return look;
 
+  if (effect === 'haze') {
+    const fast = EASE_OUT(clamp01(elapsed / 0.3));
+    look.opacity = 0.55 + 0.45 * fast;
+    look.blur = 3 * (1 - fast);
+  }
+
   let scale = 1;
   let translateY = 0;
-  const long = end - start >= SINGER_LONG_WORD;
-  const sustain = settings.sustain && now && long;
-
-  if (now && settings.effect === 'haze' && !sung) {
-    const out = Math.min(1, p / 0.35);
-    look.opacity = 0.55 + 0.45 * out;
-    translateY += 0.12 * em * (1 - out);
-  } else if (!sung && !now && settings.effect === 'haze') {
-    look.opacity = 0.55;
-    translateY += 0.12 * em;
+  if (effect === 'haze') {
+    translateY = 0.12 * em * (1 - EASE_SW(clamp01(elapsed / 0.4)));
   }
 
-  if ((now || sung) && settings.effect === 'lift') {
-    translateY -= 0.07 * em;
-  }
+  const long = real >= SINGER_LONG_WORD;
+  const sustaining = settings.sustain && now && long;
 
-  if (now && settings.effect === 'pop' && !sustain) {
-    // Short bounce on the first syllable (0.42 s).
-    const u = (time - start) / 0.42;
-    if (u >= 0 && u < 1) {
-      const k = u < 0.4 ? u / 0.4 : (1 - u) / 0.6;
-      scale += 0.16 * k;
-      translateY -= 0.05 * em * k;
+  if (sustaining) {
+    // A held note swells over the length of the word.
+    const s = EASE_SUSTAIN(clamp01(elapsed / duration));
+    const startY = effect === 'haze' ? 0.12 * em : 0;
+    const targetY = (effect === 'lift' ? -0.1 : -0.04) * em;
+    scale = 1 + 0.075 * s;
+    translateY = startY + (targetY - startY) * s;
+  } else {
+    if (effect === 'lift') {
+      // «Подъём»: the word rises a little as it is sung.
+      translateY -= 0.07 * em * EASE_SW(clamp01(elapsed / 0.5));
+    }
+    if (effect === 'pop' && now) {
+      // Short bounce on the first syllable (0.42 s).
+      const u = elapsed / 0.42;
+      if (u >= 0 && u < 1) {
+        if (u < 0.4) {
+          const e = EASE_POP(u / 0.4);
+          scale += 0.16 * e;
+          translateY -= 0.05 * em * e;
+        } else {
+          const e = EASE_POP((u - 0.4) / 0.6);
+          scale += 0.16 * (1 - e);
+          translateY -= 0.05 * em * (1 - e);
+        }
+      }
+    }
+    if (sung && long && settings.sustain) {
+      // The held word settles back after it ends.
+      const since = time - end;
+      if (since >= 0 && since < 0.5) {
+        const k = EASE_SW(since / 0.5);
+        const startY = (effect === 'lift' ? -0.1 : -0.04) * em;
+        const endY = effect === 'lift' ? -0.07 * em : 0;
+        scale = 1.075 - 0.075 * k;
+        translateY = startY + (endY - startY) * k;
+      }
     }
   }
 
-  if (sustain) {
-    scale += 0.075 * p;
-    translateY -= (settings.effect === 'lift' ? 0.1 : 0.04) * em * p;
-  }
-
-  if (scale !== 1) look.scale = scale;
-  if (translateY) look.translateY = translateY;
+  if (look.opacity !== undefined && look.opacity > 0.999) delete look.opacity;
+  if (look.blur !== undefined && look.blur < 0.05) delete look.blur;
+  if (Math.abs(scale - 1) > 0.001) look.scale = scale;
+  if (Math.abs(translateY) > 0.05) look.translateY = translateY;
   return look;
 };
 
-/** Opacity of a lyric line: with focus on, the other lines step back and the
- *  next one stays readable. */
-export const singerLineOpacity = (settings: SingerSettings, active: boolean, next: boolean): number => {
-  if (active) return 1;
-  if (settings.focus) return next ? 0.4 : 0.22;
-  return 0.4;
+export interface SingerLineLook {
+  /** Text colour alpha: active lines are full strength, the others recede. */
+  alpha: number;
+  blur: number;
+  /** Accent halo strength on the active line (0 for word-lit Singer lines). */
+  glow: number;
+  scale: number;
+}
+
+/** How a timed line looks next to the one being sung: with focus on, the other
+ *  lines step back and the next one stays readable. */
+export const singerLineLook = (
+  settings: SingerSettings,
+  active: boolean,
+  next: boolean,
+  singerOn = true,
+  hasWords = false,
+): SingerLineLook => {
+  if (active) return { alpha: 1, blur: 0, glow: hasWords ? 0 : 1, scale: 1.05 };
+  if (singerOn && settings.focus) {
+    return next
+      ? { alpha: 0.4, blur: 0.5, glow: 0, scale: 1 }
+      : { alpha: 0.22, blur: 2, glow: 0, scale: 1 };
+  }
+  return { alpha: 0.3, blur: 1.3, glow: 0, scale: 1 };
 };
