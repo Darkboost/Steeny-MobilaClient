@@ -5,7 +5,7 @@ import Button from '@/components/ui/Button';
 import Pane from '@/components/ui/Pane';
 import { Text } from '@/components/ui/Text';
 import {
-  checkForUpdate,
+  checkForUpdateDetailed,
   currentVersion,
   downloadAndInstallUpdate,
   UPDATE_REPO,
@@ -40,9 +40,15 @@ export default function SettingsUpdatesScreen() {
     setChecking(true);
     setUpdate(null);
     try {
-      const found = await checkForUpdate();
+      const { update: found, error } = await checkForUpdateDetailed();
       setUpdate(found);
-      setNotice(found ? `Доступна версия ${found.version}` : 'Новых версий не нашлось');
+      setNotice(
+        error
+          ? 'Не удалось проверить обновления'
+          : found
+            ? `Доступна версия ${found.version}`
+            : 'Новых версий не нашлось',
+      );
     } catch {
       setNotice('Не удалось проверить обновления');
     } finally {

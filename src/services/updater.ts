@@ -8,15 +8,38 @@ import * as IntentLauncher from 'expo-intent-launcher';
  * GitHub repository whose Releases carry the built APK. Change this if the
  * project moves to another account or repository name.
  */
-export const UPDATE_REPO = 'Darkboost/steenymobila';
+export const UPDATE_REPO = 'Darkboost/Steeny-MobilaClient';
 
 export interface UpdateInfo {
-  /** Version from the release tag, without a leading `v`. */
+  /** Normalized version from the release tag or title (`major.minor.patch`). */
   version: string;
   /** Direct download URL of the `.apk` release asset. */
   url: string;
   /** Release notes (markdown), if the release has any. */
   notes: string | null;
+}
+
+export interface UpdateCheckResult {
+  update: UpdateInfo | null;
+  /** The request itself failed; no update found is not the same as no connection. */
+  error: boolean;
+}
+
+interface GitHubRelease {
+  tag_name?: string | null;
+  name?: string | null;
+  body?: string | null;
+  draft?: boolean;
+  prerelease?: boolean;
+  assets?: { name?: string | null; browser_download_url?: string | null }[];
+}
+
+/** `Release 1.0`, `v2.1.3`, `1.2` → `[major, minor, patch]`, or `null`. */
+export function parseVersion(value: unknown): [number, number, number] | null {
+  if (typeof value !== 'string') return null;
+  const match = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(value);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
 }
 
 /** The running build's version, from app config (`expo.version`). */
@@ -26,16 +49,66 @@ export function currentVersion(): string {
 
 /** Numeric comparison of dotted versions: true when `candidate` > `base`. */
 export function isNewerVersion(candidate: string, base: string): boolean {
-  const parse = (v: string) => v.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
-  const a = parse(candidate);
-  const b = parse(base);
-  const len = Math.max(a.length, b.length);
-  for (let i = 0; i < len; i += 1) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
-    if (x !== y) return x > y;
+  const a = parseVersion(candidate);
+  const b = parseVersion(base);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] > b[i];
   }
   return false;
+}
+
+function releaseVersion(release: GitHubRelease): string | null {
+  // This repository names its releases «Release 1.0» while the tag itself is
+  // just «Release», so look at the tag first and fall back to the title.
+  const parsed = parseVersion(release.tag_name) ?? parseVersion(release.name);
+  return parsed ? parsed.join('.') : null;
+}
+
+function apkUrl(release: GitHubRelease): string | null {
+  const apks = (release.assets ?? []).filter(
+    (asset): asset is { name?: string | null; browser_download_url: string } =>
+      Boolean(asset.browser_download_url) && (asset.name ?? '').toLowerCase().endsWith('.apk'),
+  );
+  const preferred = apks.find((asset) => (asset.name ?? '').toLowerCase().includes('steeny'));
+  return (preferred ?? apks[0])?.browser_download_url ?? null;
+}
+
+const RELEASES_API = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=10`;
+
+/**
+ * Asks GitHub for recent releases and picks the newest published APK that is
+ * newer than the running build. Uses the releases list rather than
+ * `releases/latest` so a release with a non-numeric tag still works via its
+ * title and a release without an APK does not hide the previous one.
+ */
+export async function checkForUpdateDetailed(): Promise<UpdateCheckResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(RELEASES_API, {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { update: null, error: res.status !== 404 };
+    const payload = (await res.json()) as unknown;
+    if (!Array.isArray(payload)) return { update: null, error: true };
+    let newest: UpdateInfo | null = null;
+    for (const release of payload as GitHubRelease[]) {
+      if (!release || release.draft || release.prerelease) continue;
+      const version = releaseVersion(release);
+      const url = apkUrl(release);
+      if (!version || !url) continue;
+      if (!isNewerVersion(version, currentVersion())) continue;
+      if (newest && !isNewerVersion(version, newest.version)) continue;
+      newest = { version, url, notes: release.body?.trim() || null };
+    }
+    return { update: newest, error: false };
+  } catch {
+    return { update: null, error: true };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -44,28 +117,7 @@ export function isNewerVersion(candidate: string, base: string): boolean {
  * must never surface an error to the user.
  */
 export async function checkForUpdate(): Promise<UpdateInfo | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github+json' },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      tag_name?: string;
-      body?: string | null;
-      assets?: { name?: string; browser_download_url?: string }[];
-    };
-    const tag = data.tag_name;
-    if (!tag || !isNewerVersion(tag, currentVersion())) return null;
-    const apk = (data.assets ?? []).find((a) => (a.name ?? '').toLowerCase().endsWith('.apk'));
-    if (!apk?.browser_download_url) return null;
-    return {
-      version: tag.replace(/^v/i, ''),
-      url: apk.browser_download_url,
-      notes: data.body ?? null,
-    };
-  } catch {
-    return null;
-  }
+  return (await checkForUpdateDetailed()).update;
 }
 
 /**
