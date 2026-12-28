@@ -13,7 +13,7 @@ import { usePlayerStore } from '@/store/playerStore';
 import { useSingerStore } from '@/store/singerStore';
 import { DISPLAY, MEDIA_INK, useTheme, useThemedStyles, withAlpha, type Theme } from '@/theme';
 import type { PlayableTrack, SingerDocument, SingerLine } from '@/types';
-import { lineAt, type SyncedLine } from '@/utils/lyrics';
+import { lineAt, LYRICA_NAME, type SyncedLine } from '@/utils/lyrics';
 import { openPlusCheckout } from '@/utils/plus';
 import { matchSingerLines, singerLineOpacity, type SingerSettings } from '@/utils/singer';
 
@@ -44,6 +44,9 @@ export default function LyricsView({ track, visible }: Props) {
   const openPlus = () => openPlusCheckout(singerName || 'Lyrica Singer v1');
   const shownError =
     sync.error && (!sync.targetId || sync.targetId === shown?.id) ? sync.error : null;
+  const shownPending = sync.pending && (!sync.targetId || sync.targetId === shown?.id);
+  const shownOutdated = sync.isOutdated(shown);
+  const shownRegenerable = sync.isRegenerable(shown);
 
   if (!visible) return null;
 
@@ -115,15 +118,25 @@ export default function LyricsView({ track, visible }: Props) {
       {sync.offered ? (
         <View style={styles.sync}>
           {shownError ? <Text style={styles.error}>{shownError}</Text> : null}
+          {shownOutdated ? (
+            <Text style={styles.syncNote}>
+              Сделано {sync.modelName(shown)} — можно переделать в {LYRICA_NAME}
+            </Text>
+          ) : null}
           <Button
             label={
-              sync.pending
+              shownPending
                 ? `Расставляем тайминги${sync.progress ? ` · ${Math.round(sync.progress)}%` : '…'}`
-                : 'Синхронизировать текст'
+                : shownOutdated
+                  ? `Пересинхронизировать в ${LYRICA_NAME}`
+                  : shownRegenerable
+                    ? 'Перегенерировать'
+                    : 'Синхронизировать текст'
             }
-            icon="sparkle"
+            icon={shownOutdated || shownRegenerable ? 'refresh' : 'sparkle'}
             size="small"
-            busy={sync.pending}
+            busy={shownPending}
+            disabled={sync.pending && !shownPending}
             onPress={sync.start}
           />
         </View>
@@ -411,5 +424,6 @@ const createStyles = (t: Theme) =>
     missing: { alignItems: 'center', gap: 14 },
     note: { color: withAlpha(MEDIA_INK, 0.74), fontSize: 14, lineHeight: 20, textAlign: 'center' },
     sync: { alignItems: 'center', gap: 8, paddingVertical: 10 },
+    syncNote: { color: withAlpha(MEDIA_INK, 0.72), fontSize: 12, lineHeight: 17, textAlign: 'center' },
     error: { color: t.danger, fontSize: 12.5, lineHeight: 17, textAlign: 'center' },
   });

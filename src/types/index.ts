@@ -681,6 +681,12 @@ export interface LyricsResponse {
   duration?: number;
   /** True when the timings came out of the Lyrica synchronizer. */
   ai_synced?: boolean;
+  /** Which synchronizer made `synced`: `lyrica-v1.1`, `lyrica-v1` or `steeny-old`. */
+  ai_model?: string;
+  /** How well Lyrica matched the timings to the recording, 0..1. */
+  match_ratio?: number;
+  /** Version of the timing pipeline that produced `synced`. */
+  timing_version?: number;
   /** Lyrica Singer v1: every word's timing, for Steeny Plus alone. */
   singer?: Nullable<SingerDocument>;
   /** The song has Singer words (also set when they are locked behind Plus). */

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiService } from '@/services/endpoints';
 import { useAuthStore } from '@/store/authStore';
 import { usePlayerStore } from '@/store/playerStore';
@@ -6,7 +6,10 @@ import type {
   LyricaSyncResponse, LyricsResponse, LyricsSource, Nullable, PlayableTrack, SingerDocument,
 } from '@/types';
 import { errorText } from '@/utils/errors';
-import { AUTO_ID, hasText, lyricsQuery, mergeTexts, type SyncedLine } from '@/utils/lyrics';
+import {
+  AUTO_ID, hasText, LYRICA_MODEL, LYRICA_NAME, lyricsModel, lyricsModelName, lyricsQuery,
+  mergeTexts, resultModel, type SyncedLine,
+} from '@/utils/lyrics';
 import { normalizeSinger } from '@/utils/singer';
 
 const POLL_MS = 4000;
@@ -33,6 +36,8 @@ interface Timed {
   id: LyricsSource['id'];
   lines: SyncedLine[];
   name: string;
+  /** The synchronizer version that made these lines. */
+  model: string;
   singer?: Nullable<SingerDocument>;
 }
 
@@ -45,10 +50,12 @@ const singerFlags = (data: LyricaSyncResponse): Pick<Sync, 'singer' | 'singerAva
 /** Lyrica results are kept per text id, so another source can still show its own timing. */
 const rememberTimed = (list: Timed[], id: LyricsSource['id'], data: LyricaSyncResponse): Timed[] => {
   if (!data.synced?.length) return list;
+  const model = resultModel(data.result_model);
   const result: Timed = {
     id,
     lines: data.synced,
-    name: data.result_name || data.name || 'Lyrica',
+    name: data.result_name || data.name || lyricsModelName(model) || LYRICA_NAME,
+    model,
     singer: data.singer,
   };
   return [...list.filter((item) => item.id !== id), result];
@@ -156,6 +163,26 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
   // A job resumed from the server has no local target yet; the shown text stands in for it.
   const activeTargetId = syncTargetId ?? shown?.id ?? null;
 
+  /** Keep a finished Lyrica result (and, for the track's own text, refresh its metadata). */
+  const rememberResult = useCallback((targetId: LyricsSource['id'], data: LyricaSyncResponse) => {
+    setTimed((prev) => rememberTimed(prev, targetId, data));
+    const synced = data.synced;
+    if (targetId !== AUTO_ID || !synced?.length) return;
+    const model = resultModel(data.result_model);
+    setPrimary((prev) =>
+      prev
+        ? {
+            ...prev,
+            synced,
+            source: data.result_name || data.name || lyricsModelName(model) || LYRICA_NAME,
+            ai_synced: true,
+            ai_model: model,
+            ...(typeof data.match_ratio === 'number' ? { match_ratio: data.match_ratio } : {}),
+          }
+        : prev,
+    );
+  }, []);
+
   // The server drops a job nobody asks about, so it is asked until it is done.
   useEffect(() => {
     if (!pending) return;
@@ -167,9 +194,7 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
         if (!alive.current) return;
         const available = data.available !== false;
         if (data.status === 'done' && data.synced?.length) {
-          if (activeTargetId !== null) {
-            setTimed((prev) => rememberTimed(prev, activeTargetId, data));
-          }
+          if (activeTargetId !== null) rememberResult(activeTargetId, data);
           setSync({ status: 'idle', available: true, ...singerFlags(data) });
           setSyncTargetId(null);
           syncBusy.current = false;
@@ -200,28 +225,59 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     };
     timer = setTimeout(ask, POLL_MS);
     return () => clearTimeout(timer);
-  }, [pending, activeTargetId, track]);
+  }, [pending, activeTargetId, track, rememberResult]);
+
+  /** Which synchronizer is responsible for a text's timings, including a fresh local result. */
+  const modelOf = (text: LyricsSource | null | undefined): string | null => {
+    if (!text) return null;
+    const local = timed.find((item) => item.id === text.id);
+    return local?.model ?? lyricsModel(text);
+  };
+  const isOutdated = (text: LyricsSource | null | undefined): boolean => {
+    const model = modelOf(text);
+    return model !== null && model !== LYRICA_MODEL;
+  };
+  const isRegenerable = (text: LyricsSource | null | undefined): boolean =>
+    modelOf(text) === LYRICA_MODEL;
+  const canSynchronize = (text: LyricsSource | null | undefined): boolean => {
+    if (!text || !sync.available) return false;
+    // Lyrica-made timings can always be redone: an old version's move to v1.1,
+    // the current one's regenerate.
+    if (modelOf(text)) return true;
+    if (text.synced?.length || timed.some((item) => item.id === text.id)) return false;
+    return hasText(text);
+  };
 
   const synchronize = async (target: LyricsSource | null | undefined) => {
-    if (!target?.plain || target.synced?.length || timed.some((item) => item.id === target.id)) return;
+    if (!target || !canSynchronize(target)) return;
     if (syncBusy.current || pending) return;
-    syncBusy.current = true;
     const targetId = target.id;
+    const model = modelOf(target);
+    // The server times a text it signed (`text_token`). An old result can lack
+    // its plain words; another known text is sent as the fallback the server
+    // itself falls back to, and its own cache still provides the words.
+    const ownPlain = target.plain?.trim() ? target.plain : '';
+    const fallbackPlain = model && !ownPlain
+      ? texts.find((text) => text.plain?.trim())?.plain ?? ''
+      : '';
+    const plain = ownPlain || fallbackPlain;
+    const textToken = ownPlain ? target.text_token : undefined;
+    syncBusy.current = true;
     setSyncTargetId(targetId);
     setSync({ status: 'queued', available: true });
     try {
       const { data } = await apiService.lyricaSync({
         ...query(),
-        plain: target.plain,
-        text_token: target.text_token,
+        ...(plain ? { plain } : {}),
+        ...(plain && textToken ? { text_token: textToken } : {}),
         manual: true,
         // A finished job for this track belongs to the text it was made for;
-        // `regenerate` lets another text be timed instead of returning it.
+        // `regenerate` redoes it for this text — a legacy result moves to v1.1.
         regenerate: true,
       });
       if (!alive.current) return;
       if (data.status === 'done' && data.synced?.length) {
-        setTimed((prev) => rememberTimed(prev, targetId, data));
+        rememberResult(targetId, data);
         setSyncTargetId(null);
         setSync({ status: 'idle', available: true, ...singerFlags(data) });
         syncBusy.current = false;
@@ -314,11 +370,15 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
       ...sync,
       pending,
       targetId: syncTargetId,
-      /** Timings can be made for the text on screen. */
-      offered: sync.available && hasText(shown) && !lines,
+      /** Timings can be made (or remade) for the text on screen. */
+      offered: canSynchronize(shown),
       start: () => synchronize(shown),
       startText: (text: LyricsSource) => synchronize(text),
       isSynced,
+      canSync: canSynchronize,
+      isOutdated,
+      isRegenerable,
+      modelName: (text: LyricsSource | null | undefined) => lyricsModelName(modelOf(text)),
     },
   };
 }

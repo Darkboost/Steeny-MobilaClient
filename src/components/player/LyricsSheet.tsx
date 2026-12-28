@@ -10,7 +10,7 @@ import type { Lyrics } from '@/hooks/useLyrics';
 import { useTheme, useThemedStyles, withAlpha, type Theme } from '@/theme';
 import type { LyricsSource, PlayableTrack } from '@/types';
 import { formatDuration } from '@/utils/format';
-import { hasText, previewOf } from '@/utils/lyrics';
+import { isLyricsModelName, LYRICA_NAME, previewOf } from '@/utils/lyrics';
 
 /** `source:<name>` keeps the texts of one service. */
 type Filter = 'all' | 'synced' | 'plain' | 'chosen' | `source:${string}`;
@@ -32,6 +32,9 @@ interface Props {
 interface CardSync {
   synced: boolean;
   offered: boolean;
+  outdated: boolean;
+  regenerable: boolean;
+  modelName: string;
   pending: boolean;
   blocked: boolean;
   progress?: number;
@@ -55,13 +58,18 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
     sync.status === 'error' && (!sync.targetId || sync.targetId === shown?.id)
       ? sync.error ?? null
       : null;
+  const shownOutdated = sync.isOutdated(shown);
+  const shownRegenerable = sync.isRegenerable(shown);
 
   const syncFor = (text: LyricsSource): CardSync => {
     const synced = sync.isSynced(text);
     const active = pending && sync.targetId === text.id;
     return {
       synced,
-      offered: sync.available && !synced && hasText(text),
+      offered: sync.canSync(text),
+      outdated: sync.isOutdated(text),
+      regenerable: sync.isRegenerable(text),
+      modelName: sync.modelName(text),
       pending: active,
       blocked: pending,
       progress: active ? sync.progress : undefined,
@@ -116,8 +124,16 @@ export default function LyricsSheet({ visible, track, lyrics, onClose }: Props) 
       {sync.offered ? (
         <View style={styles.topSync}>
           <Button
-            label={shownPending ? progressLabel(sync.progress) : 'Синхронизировать текст'}
-            icon="sparkle"
+            label={
+              shownPending
+                ? progressLabel(sync.progress)
+                : shownOutdated
+                  ? `Пересинхронизировать в ${LYRICA_NAME}`
+                  : shownRegenerable
+                    ? 'Перегенерировать'
+                    : 'Синхронизировать текст'
+            }
+            icon={shownOutdated || shownRegenerable ? 'refresh' : 'sparkle'}
             size="small"
             busy={shownPending}
             disabled={pending && !shownPending}
@@ -201,6 +217,13 @@ function Card({ text, selected, sync, onPress }: CardProps) {
   const theme = useTheme();
   const styles = useThemedStyles(createStyles);
   const synced = Boolean(text.synced?.length) || sync.synced;
+  const aiSource = Boolean(text.ai_synced) || isLyricsModelName(text.source);
+  const service = aiSource && sync.modelName ? sync.modelName : text.source || 'Steeny Lyrics';
+  const badge = synced
+    ? !aiSource && sync.modelName
+      ? `Синхронный · ${sync.modelName}`
+      : 'Синхронный'
+    : 'Не синхронный';
   const details = [
     [text.artist, text.title].filter(Boolean).join(' — '),
     text.album,
@@ -223,10 +246,10 @@ function Card({ text, selected, sync, onPress }: CardProps) {
       >
         <View style={styles.cardHead}>
           <Text style={styles.service} numberOfLines={1}>
-            {text.source || 'Steeny Lyrics'}
+            {service}
           </Text>
           {chosen ? <Text style={[styles.badge, styles.chosen]}>{chosen}</Text> : null}
-          <Text style={[styles.badge, synced && styles.synced]}>{synced ? 'Синхронный' : 'Не синхронный'}</Text>
+          <Text style={[styles.badge, synced && styles.synced]}>{badge}</Text>
           {selected ? <Icon name="check" size={16} color={theme.accent} /> : null}
         </View>
         {details ? (
@@ -245,10 +268,16 @@ function Card({ text, selected, sync, onPress }: CardProps) {
               sync.pending
                 ? progressLabel(sync.progress)
                 : sync.error
-                  ? 'Повторить синхронизацию'
-                  : 'Синхронизировать'
+                  ? sync.outdated
+                    ? 'Повторить пересинхронизацию'
+                    : 'Повторить синхронизацию'
+                  : sync.outdated
+                    ? `Пересинхронизировать в ${LYRICA_NAME}`
+                    : sync.regenerable
+                      ? 'Перегенерировать'
+                      : 'Синхронизировать'
             }
-            icon="sparkle"
+            icon={sync.outdated || sync.regenerable ? 'refresh' : 'sparkle'}
             kind="soft"
             size="small"
             busy={sync.pending}
