@@ -42,6 +42,18 @@ const singerFlags = (data: LyricaSyncResponse): Pick<Sync, 'singer' | 'singerAva
   singerLocked: data.singer_locked,
 });
 
+/** Lyrica results are kept per text id, so another source can still show its own timing. */
+const rememberTimed = (list: Timed[], id: LyricsSource['id'], data: LyricaSyncResponse): Timed[] => {
+  if (!data.synced?.length) return list;
+  const result: Timed = {
+    id,
+    lines: data.synced,
+    name: data.result_name || data.name || 'Lyrica',
+    singer: data.singer,
+  };
+  return [...list.filter((item) => item.id !== id), result];
+};
+
 /**
  * Every text of one track: the server's best match, the other services, what
  * listeners chose and what was found by hand. Lives as long as the track does,
@@ -59,9 +71,12 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
   const [picked, setPicked] = useState<LyricsSource[]>([]);
   const [pickedId, setPickedId] = useState<LyricsSource['id'] | null>(null);
   const [found, setFound] = useState<Found | null>(null);
-  /** Timings (and Singer words) that Lyrica made for one of the texts. */
-  const [timed, setTimed] = useState<Timed | null>(null);
+  /** Timings (and Singer words) that Lyrica made for the texts. */
+  const [timed, setTimed] = useState<Timed[]>([]);
   const [sync, setSync] = useState<Sync>({ status: 'idle', available: true });
+  /** The text the current Lyrica job was started for. */
+  const [syncTargetId, setSyncTargetId] = useState<LyricsSource['id'] | null>(null);
+  const syncBusy = useRef(false);
   const searchId = useRef(0);
   const alive = useRef(true);
 
@@ -81,7 +96,7 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     if (requested.current && !isPlus) {
       // Plus may have ended: drop the old words while the locked payload loads.
       setPrimary((prev) => (prev?.singer ? { ...prev, singer: null, singer_locked: true } : prev));
-      setTimed((prev) => (prev?.singer ? { ...prev, singer: undefined } : prev));
+      setTimed((prev) => prev.map((item) => (item.singer ? { ...item, singer: undefined } : item)));
     }
     requested.current = true;
     requestedPlus.current = isPlus;
@@ -130,66 +145,94 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
   }, [texts, pickedId, loading]);
 
   // A finished Lyrica job replaces the timings of the text it was made for.
-  const lines: SyncedLine[] | null = timed && timed.id === shown?.id
-    ? timed.lines
+  const shownTimed = shown ? timed.find((item) => item.id === shown.id) : undefined;
+  const lines: SyncedLine[] | null = shownTimed
+    ? shownTimed.lines
     : shown?.synced?.length
       ? shown.synced
       : null;
 
   const pending = sync.status === 'queued' || sync.status === 'processing';
-  const shownId = shown?.id;
+  // A job resumed from the server has no local target yet; the shown text stands in for it.
+  const activeTargetId = syncTargetId ?? shown?.id ?? null;
 
   // The server drops a job nobody asks about, so it is asked until it is done.
   useEffect(() => {
-    if (!pending || shownId === undefined) return;
+    if (!pending) return;
     let timer: ReturnType<typeof setTimeout>;
     const params = lyricsQuery(track, usePlayerStore.getState().duration);
     const ask = async () => {
       try {
         const { data } = await apiService.lyricaStatus(params);
         if (!alive.current) return;
+        const available = data.available !== false;
         if (data.status === 'done' && data.synced?.length) {
-          setTimed({
-            id: shownId,
-            lines: data.synced,
-            name: data.result_name || data.name || 'Lyrica',
-            singer: data.singer,
-          });
+          if (activeTargetId !== null) {
+            setTimed((prev) => rememberTimed(prev, activeTargetId, data));
+          }
           setSync({ status: 'idle', available: true, ...singerFlags(data) });
+          setSyncTargetId(null);
+          syncBusy.current = false;
           return;
         }
-        setSync({ ...progressOf(data), available: true, ...singerFlags(data) });
+        if (data.status === 'queued' || data.status === 'processing') {
+          setSync({ ...progressOf(data), available, ...singerFlags(data) });
+          timer = setTimeout(ask, POLL_MS);
+          return;
+        }
+        if (data.status === 'idle' && data.note) {
+          setSync({
+            status: 'error',
+            error: data.note,
+            available,
+            ...singerFlags(data),
+          });
+          syncBusy.current = false;
+          return;
+        }
+        setSync({ ...progressOf(data), available, ...singerFlags(data) });
+        setSyncTargetId(null);
+        syncBusy.current = false;
       } catch {
         /* a lost answer is not a failed job */
+        timer = setTimeout(ask, POLL_MS);
       }
-      timer = setTimeout(ask, POLL_MS);
     };
     timer = setTimeout(ask, POLL_MS);
     return () => clearTimeout(timer);
-  }, [pending, shownId, track]);
+  }, [pending, activeTargetId, track]);
 
-  const synchronize = async () => {
-    if (!shown?.plain || pending) return;
+  const synchronize = async (target: LyricsSource | null | undefined) => {
+    if (!target?.plain || target.synced?.length || timed.some((item) => item.id === target.id)) return;
+    if (syncBusy.current || pending) return;
+    syncBusy.current = true;
+    const targetId = target.id;
+    setSyncTargetId(targetId);
     setSync({ status: 'queued', available: true });
     try {
       const { data } = await apiService.lyricaSync({
         ...query(),
-        plain: shown.plain,
-        text_token: shown.text_token,
+        plain: target.plain,
+        text_token: target.text_token,
         manual: true,
+        // A finished job for this track belongs to the text it was made for;
+        // `regenerate` lets another text be timed instead of returning it.
+        regenerate: true,
       });
       if (!alive.current) return;
       if (data.status === 'done' && data.synced?.length) {
-        setTimed({
-          id: shown.id,
-          lines: data.synced,
-          name: data.result_name || data.name || 'Lyrica',
-          singer: data.singer,
-        });
+        setTimed((prev) => rememberTimed(prev, targetId, data));
+        setSyncTargetId(null);
         setSync({ status: 'idle', available: true, ...singerFlags(data) });
-      } else {
-        setSync({ ...progressOf(data), available: data.available !== false, ...singerFlags(data) });
+        syncBusy.current = false;
+        return;
       }
+      const available = data.available !== false;
+      const outcome = progressOf(data);
+      setSync({ ...outcome, available, ...singerFlags(data) });
+      if (outcome.status === 'queued' || outcome.status === 'processing') return;
+      if (outcome.status === 'idle') setSyncTargetId(null);
+      syncBusy.current = false;
     } catch (e) {
       if (!alive.current) return;
       setSync({
@@ -197,6 +240,7 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
         error: errorText(e, 'Не удалось запустить синхронизацию'),
         available: true,
       });
+      syncBusy.current = false;
     }
   };
 
@@ -242,10 +286,12 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
 
   // The server sends `singer` only to Plus (or when billing is not open yet).
   // Active Plus is also watched above so ending it drops any cached words.
-  const rawSinger = timed && timed.id === shown?.id ? timed.singer : shown?.singer;
+  const rawSinger = shownTimed ? shownTimed.singer : shown?.singer;
   const singer = useMemo(() => normalizeSinger(rawSinger), [rawSinger]);
   const singerAvailable = Boolean(primary?.singer_available || sync.singerAvailable || singer);
   const singerLocked = !singer && Boolean(primary?.singer_locked || sync.singerLocked);
+  const isSynced = (text: LyricsSource | null | undefined): boolean =>
+    Boolean(text && (text.synced?.length || timed.some((item) => item.id === text.id)));
 
   return {
     loading: loading && !shown,
@@ -254,7 +300,7 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     texts,
     shown,
     lines,
-    sourceName: shown && timed?.id === shown.id ? timed.name : shown?.source,
+    sourceName: shown && shownTimed ? shownTimed.name : shown?.source,
     /** Lyrica Singer v1 word timings, available only with Steeny Plus. */
     singer,
     singerName: sync.singerAvailable || primary?.singer_available ? 'Lyrica Singer v1' : null,
@@ -267,9 +313,12 @@ export function useLyrics(track: PlayableTrack, active: boolean) {
     sync: {
       ...sync,
       pending,
+      targetId: syncTargetId,
       /** Timings can be made for the text on screen. */
       offered: sync.available && hasText(shown) && !lines,
-      start: synchronize,
+      start: () => synchronize(shown),
+      startText: (text: LyricsSource) => synchronize(text),
+      isSynced,
     },
   };
 }

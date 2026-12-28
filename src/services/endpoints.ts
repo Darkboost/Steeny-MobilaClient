@@ -502,7 +502,9 @@ export const apiService = {
   chooseLyrics: (body: { title: string; artist: string; choice: Partial<LyricsSource> }) =>
     api.post<{ texts: LyricsSource[] }>('/api/lyrics/choices', body),
   /** Queue a Lyrica synchronization; only `manual: true` starts a new run. */
-  lyricaSync: (body: LyricsQuery & { plain?: string; text_token?: string; manual?: boolean }) =>
+  lyricaSync: (
+    body: LyricsQuery & { plain?: string; text_token?: string; manual?: boolean; regenerate?: boolean },
+  ) =>
     api.post<LyricaSyncResponse>('/api/lyrics/lyrica', body),
   /** Poll an in-flight Lyrica job (GET keeps it alive). */
   lyricaStatus: (params: LyricsQuery) =>

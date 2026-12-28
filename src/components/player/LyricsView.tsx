@@ -42,6 +42,8 @@ export default function LyricsView({ track, visible }: Props) {
   } = lyrics;
 
   const openPlus = () => openPlusCheckout(singerName || 'Lyrica Singer v1');
+  const shownError =
+    sync.error && (!sync.targetId || sync.targetId === shown?.id) ? sync.error : null;
 
   if (!visible) return null;
 
@@ -112,7 +114,7 @@ export default function LyricsView({ track, visible }: Props) {
 
       {sync.offered ? (
         <View style={styles.sync}>
-          {sync.error ? <Text style={styles.error}>{sync.error}</Text> : null}
+          {shownError ? <Text style={styles.error}>{shownError}</Text> : null}
           <Button
             label={
               sync.pending
