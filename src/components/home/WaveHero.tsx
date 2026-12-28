@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 import { router } from 'expo-router';
 import TuneSheet, { currentTuning } from '@/components/home/TuneSheet';
@@ -8,7 +8,6 @@ import Gradient from '@/components/ui/Gradient';
 import Icon from '@/components/ui/Icon';
 import Press from '@/components/ui/Press';
 import { Text } from '@/components/ui/Text';
-import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { usePlayerStore } from '@/store/playerStore';
 import { DISPLAY, useThemedStyles, withAlpha, useTheme, type Theme } from '@/theme';
 import type { HomeWave } from '@/types';
@@ -31,10 +30,9 @@ interface Props {
 }
 
 /** The top of the home screen: one big button that starts the listener's own endless wave. */
-export default function WaveHero({ wave, onTuned, children }: Props) {
+function WaveHero({ wave, onTuned, children }: Props) {
   const theme = useTheme();
   const styles = useThemedStyles(createStyles);
-  const reduced = useReducedMotion();
   const onScreen = useOnScreen();
   const [tuning, setTuning] = useState(false);
   const waveActive = usePlayerStore((s) => s.waveActive);
@@ -58,7 +56,7 @@ export default function WaveHero({ wave, onTuned, children }: Props) {
   return (
     <View style={styles.hero}>
       <View style={styles.glow}>
-        <WaveAura playing={playing} still={reduced || !onScreen} />
+        <WaveAura paused={!onScreen} />
       </View>
       <View style={styles.fade}>
         <Gradient
@@ -115,6 +113,8 @@ export default function WaveHero({ wave, onTuned, children }: Props) {
     </View>
   );
 }
+
+export default memo(WaveHero);
 
 const createStyles = (t: Theme) =>
   StyleSheet.create({

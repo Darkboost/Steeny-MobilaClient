@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { memo, useEffect, useMemo } from 'react';
 import { Animated, Easing, Platform, StyleSheet, View } from 'react-native';
 import Svg, { Defs, Path, RadialGradient, Stop } from 'react-native-svg';
 import { mixHex, useTheme } from '@/theme';
@@ -6,6 +6,19 @@ import { mixHex, useTheme } from '@/theme';
 const NATIVE = Platform.OS !== 'web';
 /** The shapes are drawn on a square of this side, centred on the panel. */
 const SIDE = 560;
+/**
+ * The glow is soft, so on native it is rasterized at half size and scaled up.
+ * The rotating layers are cached as textures as well: the GPU only transforms
+ * bitmaps instead of redrawing three 560px radial gradients every frame.
+ */
+const RASTER = NATIVE ? SIDE / 2 : SIDE;
+const BASE_SCALE = SIDE / RASTER;
+const CACHE: { renderToHardwareTextureAndroid?: boolean; shouldRasterizeIOS?: boolean } =
+  Platform.OS === 'android'
+    ? { renderToHardwareTextureAndroid: true }
+    : Platform.OS === 'ios'
+      ? { shouldRasterizeIOS: true }
+      : {};
 
 /** A closed line around the centre that swells `lobes` times on the way. */
 const ring = (radius: number, swell: number, lobes: number, phase: number): string => {
@@ -27,21 +40,19 @@ const LAYERS = [
 ] as const;
 
 interface Props {
-  /** Breathes in time with the music. */
-  playing: boolean;
-  /** Stands still when the system asks for less motion. */
-  still: boolean;
+  /** Stops the loops while the hero is off screen or the app is in background. */
+  paused?: boolean;
 }
 
 /** The living glow behind "Моя волна": three soft rings turning against each other. */
-export default function WaveAura({ playing, still }: Props) {
+function WaveAura({ paused = false }: Props) {
   const theme = useTheme();
   const breath = useMemo(() => new Animated.Value(0), []);
   const shades = useMemo(
     () => [theme.accentDeep, mixHex(theme.accentDeep, theme.accent, 0.6), theme.accent],
     [theme.accent, theme.accentDeep],
   );
-  const active = playing && !still;
+  const active = !paused;
 
   useEffect(() => {
     if (!active) {
@@ -68,7 +79,10 @@ export default function WaveAura({ playing, still }: Props) {
           key={layer.id}
           layer={layer}
           color={shades[layer.shade]}
-          scale={breath.interpolate({ inputRange: [0, 1], outputRange: [1, 1.05 + index * 0.035] })}
+          scale={breath.interpolate({
+            inputRange: [0, 1],
+            outputRange: [BASE_SCALE, BASE_SCALE * (1.05 + index * 0.035)],
+          })}
           active={active}
         />
       ))}
@@ -111,9 +125,10 @@ function Ring({ layer, color, scale, active }: RingProps) {
 
   return (
     <Animated.View
+      {...CACHE}
       style={[styles.ring, { opacity: layer.opacity, transform: [{ rotate }, { scale }] }]}
     >
-      <Svg width={SIDE} height={SIDE}>
+      <Svg width={RASTER} height={RASTER} viewBox={`0 0 ${SIDE} ${SIDE}`}>
         <Defs>
           <RadialGradient id={`aura-${layer.id}`} cx="50%" cy="50%" r="50%">
             <Stop offset={0.08} stopColor={color} stopOpacity={0.04} />
@@ -139,5 +154,15 @@ const styles = StyleSheet.create({
     marginTop: -SIDE / 2,
     pointerEvents: 'none',
   },
-  ring: { ...StyleSheet.absoluteFill },
+  ring: {
+    position: 'absolute',
+    left: '50%',
+    top: '50%',
+    width: RASTER,
+    height: RASTER,
+    marginLeft: -RASTER / 2,
+    marginTop: -RASTER / 2,
+  },
 });
+
+export default memo(WaveAura);
