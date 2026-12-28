@@ -21,6 +21,12 @@ const GROUPS: { title: string; items: Item[] }[] = [
     items: [
       { icon: 'user', label: 'Аккаунт', description: 'Имя, юзернейм и пароль', href: '/settings/account' },
       {
+        icon: 'crown',
+        label: 'Подписка',
+        description: 'Steeny Plus, возможности и оплата',
+        href: '/settings/subscription',
+      },
+      {
         icon: 'palette',
         label: 'Оформление профиля',
         description: 'Цвета, фон, блоки и размеры',

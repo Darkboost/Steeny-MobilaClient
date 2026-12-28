@@ -722,14 +722,54 @@ export interface LyricaSyncResponse {
   singer_locked?: boolean;
 }
 
-/** GET /api/subscription — only `pay_url` is needed to open the Plus checkout. */
+/** One Plus payment in GET /api/subscription (`orders`). */
+export interface SubscriptionOrder {
+  id: string;
+  status: 'CREATING' | 'PENDING' | 'CONFIRMED' | 'CANCELED' | 'CHARGEBACKED' | 'FAILED' | string;
+  amount_kopeks: number;
+  currency: string;
+  created_at?: Nullable<string>;
+  granted_until?: Nullable<string>;
+  checkout_url?: Nullable<string>;
+  payment_method?: Nullable<string>;
+}
+
+/** Feature switches and limits computed by the backend for the current plan. */
+export interface SubscriptionCapabilities {
+  name_style?: boolean;
+  profile_effects?: boolean;
+  presence_privacy?: boolean;
+  advanced_wave?: boolean;
+  personal_mixes?: number;
+  devices?: number;
+  linked_playlists?: Nullable<number>;
+  ai_priority?: number;
+  config_hub?: boolean;
+  beta_access?: boolean;
+}
+
+/**
+ * GET /api/subscription (and the /trial, /orders/<id>/check replies). `pay_url`
+ * is signed by the server for the signed-in account and expires after 6 hours.
+ */
 export interface SubscriptionStatus {
   plan: 'plus' | 'free';
   active: boolean;
+  active_until?: Nullable<string>;
+  price_kopeks?: number;
+  currency?: string;
+  auto_renew?: boolean;
   pay_url?: Nullable<string>;
   checkout_available?: boolean;
   billing_enabled?: boolean;
+  trial_days?: number;
   trial_available?: boolean;
+  trial_active?: boolean;
+  trial_started_at?: Nullable<string>;
+  trial_ends_at?: Nullable<string>;
+  capabilities?: SubscriptionCapabilities;
+  orders?: SubscriptionOrder[];
+  dev_plus?: boolean;
 }
 
 /** One alternative lyrics version offered by the source picker. */

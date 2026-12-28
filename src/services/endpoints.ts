@@ -37,6 +37,7 @@ import type {
   LyricsSource,
   YtSearchTrack,
   LyricaSyncResponse,
+  SubscriptionOrder,
   SubscriptionStatus,
   PlaylistMember,
   PlaylistPrivacy,
@@ -513,6 +514,11 @@ export const apiService = {
   /* ---------- Steeny Plus ---------- */
   subscriptionStatus: () => api.get<SubscriptionStatus>('/api/subscription'),
   subscriptionTrial: () => api.post<SubscriptionStatus>('/api/subscription/trial'),
+  subscriptionCheckOrder: (orderId: string) =>
+    api.post<{ order: SubscriptionOrder }>(
+      `/api/subscription/orders/${encodeURIComponent(orderId)}/check`,
+      {},
+    ),
 };
 
 export type ApiService = typeof apiService;
